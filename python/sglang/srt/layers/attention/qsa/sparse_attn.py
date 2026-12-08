@@ -23,9 +23,18 @@ _L20_CONFIGS = [
 ]
 
 
+_HIP_CONFIGS = [
+    (32, (32, 4, 1)),
+    (128, (64, 4, 1)),
+    (float("inf"), (64, 2, 1)),
+]
+
+
 def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
+    if torch.version.hip is not None:
+        return next(cfg for limit, cfg in _HIP_CONFIGS if total_q <= limit)
     table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
     return next(cfg for limit, cfg in table if total_q <= limit)
 
@@ -488,20 +497,542 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
 
 
 @triton.jit
+def _sparse_gqa_decode_split(
+    q,
+    k,
+    v,
+    req_to_token,
+    row_req,
+    indices,
+    seq_lens,
+    part_out,
+    part_lse,
+    scale,
+    topk,
+    sq_m,
+    sq_h,
+    sk_n,
+    sk_h,
+    sv_n,
+    sv_h,
+    sr_m,
+    si_m,
+    sp_m,
+    sp_h,
+    sp_s,
+    sl_m,
+    sl_h,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    SPLIT_LEN: tl.constexpr,
+):
+    """One query row x one KV head group over one split of its selected tokens."""
+    row = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1)
+    split = tl.program_id(2)
+    seq_len = tl.load(seq_lens + row)
+    req = tl.load(row_req + row).to(tl.int64)
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    head_mask = offs_h < GROUP_SIZE
+    heads = group * GROUP_SIZE + offs_h
+    q_values = tl.load(
+        q + row * sq_m + heads[:, None] * sq_h + offs_d[None, :],
+        mask=head_mask[:, None],
+        other=0.0,
+    )
+    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+    k_base = k + group * sk_h
+    v_base = v + group * sv_h
+    idx_row = indices + row * si_m
+    slot_row = req_to_token + req * sr_m
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+    offs_n = tl.arange(0, BLOCK_N)
+    split_start = split * SPLIT_LEN
+    for start in range(0, SPLIT_LEN, BLOCK_N):
+        cols = split_start + start + offs_n
+        in_cols = cols < topk
+        position = tl.load(idx_row + cols, mask=in_cols, other=-1)
+        valid = in_cols & (position >= 0) & (position < seq_len)
+        safe_pos = tl.where(valid, position, 0).to(tl.int64)
+        slot = tl.load(slot_row + safe_pos, mask=valid, other=0).to(tl.int64)
+        keys = tl.load(
+            k_base + slot[None, :] * sk_n + offs_d[:, None],
+            mask=valid[None, :],
+            other=0.0,
+        ).to(q_values.dtype)
+        values = tl.load(
+            v_base + slot[:, None] * sv_n + offs_d[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(q_values.dtype)
+        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
+        alpha = tl.math.exp2(max_value - safe_max)
+        probabilities = tl.math.exp2(scores - safe_max[:, None])
+        accumulator = tl.dot(
+            probabilities.to(values.dtype), values, accumulator * alpha[:, None]
+        )
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+    has_tokens = normalizer > 0
+    denom = tl.where(has_tokens, normalizer, 1.0)
+    lse = tl.where(has_tokens, max_value + tl.math.log2(denom), -float("inf"))
+    tl.store(
+        part_out + row * sp_m + heads[:, None] * sp_h + split * sp_s + offs_d[None, :],
+        accumulator / denom[:, None],
+        mask=head_mask[:, None],
+    )
+    tl.store(part_lse + row * sl_m + heads * sl_h + split, lse, mask=head_mask)
+
+
+@triton.jit
+def _sparse_gqa_decode_combine(
+    part_out,
+    part_lse,
+    out,
+    sp_m,
+    sp_h,
+    sp_s,
+    sl_m,
+    sl_h,
+    so_m,
+    so_h,
+    NUM_SPLITS: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    offs_s = tl.arange(0, BLOCK_S)
+    offs_d = tl.arange(0, HEAD_DIM)
+    split_mask = offs_s < NUM_SPLITS
+    lse = tl.load(
+        part_lse + row * sl_m + head * sl_h + offs_s,
+        mask=split_mask,
+        other=-float("inf"),
+    )
+    top = tl.max(lse, 0)
+    safe_top = tl.where(top == -float("inf"), 0.0, top)
+    weights = tl.where(split_mask, tl.math.exp2(lse - safe_top), 0.0)
+    total = tl.sum(weights, 0)
+    partial = tl.load(
+        part_out + row * sp_m + head * sp_h + offs_s[:, None] * sp_s + offs_d[None, :],
+        mask=split_mask[:, None],
+        other=0.0,
+    )
+    result = tl.sum(partial * weights[:, None], 0) / tl.where(total > 0, total, 1.0)
+    tl.store(out + row * so_m + head * so_h + offs_d, result.to(out.dtype.element_ty))
+
+
+_DECODE_SPLIT_TARGET_PROGRAMS = 512
+
+
+def sparse_gqa_decode_splitk_triton(
+    q,
+    k_cache,
+    v_cache,
+    req_to_token,
+    row_req_pool_indices,
+    indices,
+    seq_lens,
+    scale,
+    num_splits: Optional[int] = None,
+    block_n: int = 32,
+    num_warps: int = 4,
+):
+    """In-place Split-K sparse GQA decode/verify over KV-pool slots (CUDA Graph safe)."""
+    rows, num_q_heads, head_dim = q.shape
+    num_kv_heads = k_cache.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    topk = indices.shape[-1]
+    out = torch.empty_like(q)
+    if rows == 0:
+        return out
+    assert indices.ndim == 2 and indices.stride(-1) == 1
+    assert req_to_token.stride(-1) == 1
+    assert q.stride(-1) == 1 and k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
+    num_tiles = triton.cdiv(topk, block_n)
+    if num_splits is None:
+        num_splits = triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
+    num_splits = max(1, min(num_splits, num_tiles))
+    tiles_per_split = triton.cdiv(num_tiles, num_splits)
+    num_splits = triton.cdiv(num_tiles, tiles_per_split)
+    part_out = torch.empty(
+        (rows, num_q_heads, num_splits, head_dim),
+        dtype=torch.float32,
+        device=q.device,
+    )
+    part_lse = torch.empty(
+        (rows, num_q_heads, num_splits), dtype=torch.float32, device=q.device
+    )
+    _sparse_gqa_decode_split[(rows, num_kv_heads, num_splits)](
+        q,
+        k_cache,
+        v_cache,
+        req_to_token,
+        row_req_pool_indices,
+        indices,
+        seq_lens,
+        part_out,
+        part_lse,
+        scale,
+        topk,
+        q.stride(0),
+        q.stride(1),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        v_cache.stride(0),
+        v_cache.stride(1),
+        req_to_token.stride(0),
+        indices.stride(0),
+        part_out.stride(0),
+        part_out.stride(1),
+        part_out.stride(2),
+        part_lse.stride(0),
+        part_lse.stride(1),
+        GROUP_SIZE=group_size,
+        BLOCK_M=max(16, triton.next_power_of_2(group_size)),
+        BLOCK_N=block_n,
+        HEAD_DIM=head_dim,
+        SPLIT_LEN=tiles_per_split * block_n,
+        num_warps=num_warps,
+        num_stages=1,
+    )
+    _sparse_gqa_decode_combine[(rows, num_q_heads)](
+        part_out,
+        part_lse,
+        out,
+        part_out.stride(0),
+        part_out.stride(1),
+        part_out.stride(2),
+        part_lse.stride(0),
+        part_lse.stride(1),
+        out.stride(0),
+        out.stride(1),
+        NUM_SPLITS=num_splits,
+        BLOCK_S=triton.next_power_of_2(num_splits),
+        HEAD_DIM=head_dim,
+        num_warps=4,
+    )
+    return out
+
+
+@triton.jit
+def _build_qsa_union_kernel(
+    blocks_ptr,
+    req_to_token,
+    req_idx_ptr,
+    u4_ptr,
+    mt_ptr,
+    cnt_ptr,
+    kv_len,
+    sr_m,
+    CAP: tl.constexpr,
+    NB: tl.constexpr,
+    R: tl.constexpr,
+    Q: tl.constexpr,
+):
+    """Single-launch sort+dedupe of R*NB compressed block IDs into pre-resolved KV-pool slots + membership."""
+    tile = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, CAP)
+    vals = tl.load(blocks_ptr + tile * CAP + offs)
+    skey = tl.sort((vals + 1) * CAP + offs)
+    val = skey // CAP - 1
+    src = skey - (val + 1) * CAP
+
+    prev = tl.gather(val, tl.maximum(offs - 1, 0), 0)
+    prev = tl.where(offs == 0, -1, prev)
+    valid = (val >= 0) & (val != prev)
+    pos = tl.cumsum(valid.to(tl.int32), axis=0) - 1
+    total = tl.sum(valid.to(tl.int32), axis=0)
+
+    req = tl.load(req_idx_ptr).to(tl.int64)
+    slot_row = req_to_token + req * sr_m
+    q = tl.arange(0, Q)
+    tok = val[:, None] * Q + q[None, :]
+    tok_valid = valid[:, None] & (tok >= 0) & (tok < kv_len)
+    safe_tok = tl.where(tok_valid, tok, 0).to(tl.int64)
+    phys_slot = tl.load(slot_row + safe_tok, mask=tok_valid, other=-1)
+
+    base = tile * (Q * CAP)
+    tl.store(cnt_ptr + tile, total * Q)
+    tl.store(
+        u4_ptr + base + pos[:, None] * Q + q[None, :],
+        phys_slot,
+        mask=tl.broadcast_to(valid[:, None], (CAP, Q)),
+    )
+    row = src // NB
+    one = tl.full((CAP, Q), 1, tl.int8)
+    tl.store(
+        mt_ptr
+        + tile * (R * Q * CAP)
+        + row[:, None] * (Q * CAP)
+        + pos[:, None] * Q
+        + q[None, :],
+        one,
+        mask=tl.broadcast_to((val >= 0)[:, None], (CAP, Q)),
+    )
+
+
+@triton.jit
+def _sparse_gqa_union_paged_prefill_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    req_to_token,
+    req_idx_ptr,
+    idx_ptr,
+    u4_ptr,
+    cnt_ptr,
+    mt_ptr,
+    o_ptr,
+    scale,
+    kv_len,
+    sq_row,
+    sq_head,
+    so_row,
+    so_head,
+    sk_n,
+    sk_h,
+    sv_n,
+    sv_h,
+    sr_m,
+    sidx_row,
+    su_tile,
+    sm_tile,
+    sm_row,
+    num_rows,
+    TOPK_TOKENS: tl.constexpr,
+    TAIL: tl.constexpr,
+    R: tl.constexpr,
+    BN: tl.constexpr,
+    G: tl.constexpr,
+    MR: tl.constexpr,
+    DIM: tl.constexpr,
+):
+    tile = tl.program_id(0).to(tl.int64)
+    kvh = tl.program_id(1)
+    m_off = tl.arange(0, MR)
+    d_off = tl.arange(0, DIM)
+    r_idx = m_off // G
+    h_idx = kvh * G + (m_off % G)
+    rows = tile * R + r_idx
+    row_ok = rows < num_rows
+
+    qq = tl.load(
+        q_ptr + rows[:, None] * sq_row + h_idx[:, None] * sq_head + d_off[None, :],
+        mask=row_ok[:, None],
+        other=0.0,
+    )
+    k_base = k_ptr + kvh * sk_h
+    v_base = v_ptr + kvh * sv_h
+
+    ulen = tl.load(cnt_ptr + tile)
+    sc = scale * 1.4426950408889634
+    mval = tl.full((MR,), -float("inf"), dtype=tl.float32)
+    mnorm = tl.zeros((MR,), dtype=tl.float32)
+    acc = tl.zeros((MR, DIM), dtype=tl.float32)
+
+    mx = tl.cdiv(ulen, BN)
+    offs_n = tl.arange(0, BN)
+    for tb in range(0, mx):
+        cols = tb * BN + offs_n
+        in_u = cols < ulen
+        slot_i32 = tl.load(u4_ptr + tile * su_tile + cols, mask=in_u, other=-1)
+        valid = in_u & (slot_i32 >= 0)
+        slot = tl.where(valid, slot_i32, 0).to(tl.int64)
+        kk = tl.load(
+            k_base + slot[None, :] * sk_n + d_off[:, None],
+            mask=valid[None, :],
+            other=0.0,
+        )
+        mm = tl.load(
+            mt_ptr + tile * sm_tile + r_idx[:, None] * sm_row + cols[None, :],
+            mask=valid[None, :],
+            other=0,
+        )
+        s = tl.dot(qq, kk) * sc
+        s = tl.where((mm != 0) & valid[None, :], s, -float("inf"))
+        nx = tl.maximum(mval, tl.max(s, axis=1))
+        safe_nx = tl.where(nx == -float("inf"), 0.0, nx)
+        alpha = tl.math.exp2(mval - safe_nx)
+        p = tl.math.exp2(s - safe_nx[:, None])
+        vv = tl.load(
+            v_base + slot[:, None] * sv_n + d_off[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        acc = tl.dot(p.to(vv.dtype), vv, acc=acc * alpha[:, None])
+        mnorm = mnorm * alpha + tl.sum(p, axis=1)
+        mval = nx
+
+    req = tl.load(req_idx_ptr).to(tl.int64)
+    slot_row = req_to_token + req * sr_m
+    qf = qq.to(tl.float32)
+    for j in tl.static_range(0, TAIL):
+        ttok = tl.load(
+            idx_ptr + rows * sidx_row + TOPK_TOKENS + j,
+            mask=row_ok,
+            other=-1,
+        )
+        tvalid = row_ok & (ttok >= 0) & (ttok < kv_len)
+        safe_ttok = tl.where(tvalid, ttok, 0).to(tl.int64)
+        tslot = tl.load(slot_row + safe_ttok, mask=tvalid, other=0).to(tl.int64)
+        tk = tl.load(
+            k_base + tslot[:, None] * sk_n + d_off[None, :],
+            mask=tvalid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        s = tl.sum(qf * tk, axis=1) * sc
+        s = tl.where(tvalid, s, -float("inf"))
+        nx = tl.maximum(mval, s)
+        safe_nx = tl.where(nx == -float("inf"), 0.0, nx)
+        alpha = tl.math.exp2(mval - safe_nx)
+        p = tl.where(tvalid, tl.math.exp2(s - safe_nx), 0.0)
+        tv = tl.load(
+            v_base + tslot[:, None] * sv_n + d_off[None, :],
+            mask=tvalid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        acc = acc * alpha[:, None] + p[:, None] * tv
+        mnorm = mnorm * alpha + p
+        mval = nx
+
+    denom = tl.where(mnorm > 0.0, mnorm, 1.0)
+    outv = acc / denom[:, None]
+    tl.store(
+        o_ptr + rows[:, None] * so_row + h_idx[:, None] * so_head + d_off[None, :],
+        outv.to(o_ptr.dtype.element_ty),
+        mask=row_ok[:, None],
+    )
+
+
+def sparse_gqa_union_paged_prefill_triton(
+    q,
+    k_cache,
+    v_cache,
+    req_to_token,
+    req_indices,
+    indices,
+    kv_len: int,
+    scale: float,
+    *,
+    bn: int = 32,
+    num_warps: int = 2,
+    num_stages: int = 1,
+):
+    """In-place R=2 tile-union QSA sparse prefill with pre-resolved KV-pool slots."""
+    total_q, num_q_heads, head_dim = q.shape
+    num_kv_heads = k_cache.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    assert group_size == 8 and head_dim == 256 and indices.shape[1] == 2051
+    out = torch.empty_like(q)
+    if total_q == 0:
+        return out
+    r = 2
+    even = (total_q // r) * r
+    if even > 0:
+        nt = even // r
+        nb = 512
+        cap = r * nb
+        b0 = indices[:even, 0:2048:4].contiguous()
+        blocks = torch.where(b0 >= 0, b0 >> 2, -1)
+        u4 = torch.empty((nt, cap * 4), dtype=torch.int32, device=q.device)
+        mt = torch.zeros((nt, r, cap * 4), dtype=torch.int8, device=q.device)
+        cnt = torch.empty((nt,), dtype=torch.int32, device=q.device)
+        _build_qsa_union_kernel[(nt,)](
+            blocks,
+            req_to_token,
+            req_indices,
+            u4,
+            mt,
+            cnt,
+            kv_len,
+            req_to_token.stride(0),
+            CAP=cap,
+            NB=nb,
+            R=r,
+            Q=4,
+            num_warps=4,
+            num_stages=1,
+        )
+        _sparse_gqa_union_paged_prefill_kernel[(nt, num_kv_heads)](
+            q,
+            k_cache,
+            v_cache,
+            req_to_token,
+            req_indices,
+            indices,
+            u4,
+            cnt,
+            mt,
+            out,
+            scale,
+            kv_len,
+            q.stride(0),
+            q.stride(1),
+            out.stride(0),
+            out.stride(1),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            req_to_token.stride(0),
+            indices.stride(0),
+            u4.stride(0),
+            mt.stride(0),
+            mt.stride(1),
+            even,
+            TOPK_TOKENS=2048,
+            TAIL=3,
+            R=r,
+            BN=bn,
+            G=group_size,
+            MR=r * group_size,
+            DIM=head_dim,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+    if total_q > even:
+        cu_q_tail = torch.tensor([0, 1], dtype=torch.int32, device=q.device)
+        kv_lens_t = torch.tensor([kv_len], dtype=torch.int32, device=q.device)
+        out[even:] = sparse_gqa_paged_prefill_triton(
+            q[even:].contiguous(),
+            k_cache,
+            v_cache,
+            req_to_token,
+            indices[even:].contiguous(),
+            cu_q_tail,
+            kv_lens_t,
+            scale,
+            max_q=1,
+            req_indices=req_indices,
+        )
+    return out
+
+
+@triton.jit
 def _resolve_prefill_slots(
     indices,
     slots,
     cu_q,
     slot_table,
+    req_indices,
     slot_rows,
     topk,
     si_m,
     ss_m,
     st_m,
     BLOCK: tl.constexpr,
+    HAS_REQ_INDICES: tl.constexpr,
 ):
-    """``slots[row, j] = slot_table[entry % slot_rows, indices[row, j]]``, -1
-    where the index is; one program per query row of an entry."""
+    """Resolve logical token positions to KV-pool slots in place."""
     entry = tl.program_id(1)
     q_start = tl.load(cu_q + entry)
     row = q_start + tl.program_id(0)
@@ -509,15 +1040,31 @@ def _resolve_prefill_slots(
         return
     row = row.to(tl.int64)
     cols = tl.arange(0, BLOCK)
-    token = tl.load(indices + row * si_m + cols, mask=cols < topk, other=-1)
-    valid = token >= 0
-    table_row = slot_table + (entry % slot_rows).to(tl.int64) * st_m
-    slot = tl.load(table_row + token, mask=valid, other=-1)
-    tl.store(slots + row * ss_m + cols, slot, mask=cols < topk)
+    in_bounds = cols < topk
+    token = tl.load(indices + row * si_m + cols, mask=in_bounds, other=-1)
+    valid = in_bounds & (token >= 0)
+    if HAS_REQ_INDICES:
+        req = tl.load(req_indices + entry).to(tl.int64)
+    else:
+        req = (entry % slot_rows).to(tl.int64)
+    table_row = slot_table + req * st_m
+    safe_tok = tl.where(valid, token, 0).to(tl.int64)
+    slot = tl.load(table_row + safe_tok, mask=valid, other=-1)
+    tl.store(slots + row * ss_m + cols, slot, mask=in_bounds)
 
 
 def sparse_gqa_paged_prefill_triton(
-    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+    q,
+    k_cache,
+    v_cache,
+    slot_table,
+    indices,
+    cu_q,
+    kv_lens,
+    scale,
+    *,
+    max_q,
+    req_indices: Optional[torch.Tensor] = None,
 ):
     """Chunk-prefill sparse attention that reads K/V in place from the KV pool.
 
@@ -551,12 +1098,14 @@ def sparse_gqa_paged_prefill_triton(
         slots,
         cu_q,
         slot_table,
+        req_indices if req_indices is not None else cu_q,
         slot_table.shape[0],
         topk,
         indices.stride(0),
         slots.stride(0),
         slot_table.stride(0),
         BLOCK=triton.next_power_of_2(topk),
+        HAS_REQ_INDICES=req_indices is not None,
         num_warps=4,
     )
     block_m = max(16, triton.next_power_of_2(group_size))
@@ -800,8 +1349,10 @@ __all__ = [
     "qwen_sparse_fa2_cu_seqlens_triton",
     "qwen_sparse_valid_counts_triton",
     "qwen_sparse_kv_extraction_compact_triton",
+    "sparse_gqa_decode_splitk_triton",
     "sparse_gqa_fwd_interface_triton",
     "sparse_gqa_fwd_interface_triton_ck",
     "sparse_gqa_packed_decode_triton",
     "sparse_gqa_paged_prefill_triton",
+    "sparse_gqa_union_paged_prefill_triton",
 ]

@@ -356,6 +356,17 @@ class Envs:
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+    # QSA decode / target verify on HIP: split-K sparse attention that reads the
+    # selected K/V in place from the pool, instead of packing every row's
+    # selection into scratch for a one-program-per-row kernel.
+    SGLANG_QSA_HIP_SPLITK_DECODE = EnvBool(True)
+    # QSA chunked prefill on HIP: read K/V in place from the pool (eliminating
+    # pack_qsa_prefill_kv copy and 2 GiB temp VRAM at 1M context).
+    SGLANG_QSA_HIP_PAGED_PREFILL = EnvBool(True)
+    # QSA single-request BF16 prefill on HIP: R=2 tile-union kernel sharing
+    # compressed blocks across adjacent query rows (MR = 2*8 = 16 fills 100% of
+    # CDNA2 16-row MFMA and cuts K/V HBM reads by ~45%).
+    SGLANG_QSA_HIP_UNION_PREFILL = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device

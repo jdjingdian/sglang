@@ -16,6 +16,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -39,10 +40,12 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_kv_extraction_compact_triton,
     qwen_sparse_valid_counts_triton,
+    sparse_gqa_decode_splitk_triton,
     sparse_gqa_fwd_interface_triton,
     sparse_gqa_fwd_interface_triton_ck,
     sparse_gqa_packed_decode_triton,
     sparse_gqa_paged_prefill_triton,
+    sparse_gqa_union_paged_prefill_triton,
 )
 from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout, qsa_all_to_all
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
@@ -1797,9 +1800,50 @@ class QwenSparseAttnBackend(AttentionBackend):
             req_indices = torch.arange(
                 req_to_token.shape[0], dtype=req_indices.dtype, device=q.device
             )
+        k_cache = pool.layer_router.read(layer.layer_id).key()
+        v_cache = pool.layer_router.read(layer.layer_id).value()
+        if (
+            is_hip()
+            and envs.SGLANG_QSA_HIP_UNION_PREFILL.get()
+            and len(extend_lens) == 1
+            and prefix_lens[0] >= 2048
+            and num_valid_rows >= 64
+            and self.compress_ratio == 4
+            and topk_indices.shape[1] == 2051
+            and q.dtype == torch.bfloat16
+            and k_cache.dtype == torch.bfloat16
+            and v_cache.dtype == torch.bfloat16
+            and q.shape[1] // k_cache.shape[1] == 8
+            and q.shape[2] == 256
+        ):
+            output = sparse_gqa_union_paged_prefill_triton(
+                q.contiguous(),
+                k_cache,
+                v_cache,
+                req_to_token,
+                req_indices,
+                topk_indices,
+                sequence_lens[0],
+                layer.scaling,
+            )
+            return self._pad_extend_output(output, num_output_rows)
+        if is_hip() and envs.SGLANG_QSA_HIP_PAGED_PREFILL.get():
+            output = sparse_gqa_paged_prefill_triton(
+                q.contiguous(),
+                k_cache,
+                v_cache,
+                req_to_token,
+                topk_indices,
+                cu_seqlens_q,
+                sequence_lens_tensor,
+                layer.scaling,
+                max_q=max(extend_lens, default=1),
+                req_indices=req_indices,
+            )
+            return self._pad_extend_output(output, num_output_rows)
         packed_k, packed_v = pack_qsa_prefill_kv(
-            k=pool.layer_router.read(layer.layer_id).key(),
-            v=pool.layer_router.read(layer.layer_id).value(),
+            k=k_cache,
+            v=v_cache,
             req_to_token=req_to_token,
             req_indices=req_indices,
             cu_k=cu_seqlens_k,
@@ -2301,6 +2345,28 @@ class QwenSparseAttnBackend(AttentionBackend):
                 metadata,
                 topk_indices,
             )
+
+        if (
+            k_buffer.dim() == 3
+            and is_hip()
+            and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get()
+        ):
+            row_req_pool_indices = (
+                metadata.row_req_pool_indices
+                if metadata.row_req_pool_indices is not None
+                else forward_batch.req_pool_indices
+            )
+            output = sparse_gqa_decode_splitk_triton(
+                q.contiguous(),
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                row_req_pool_indices,
+                topk_indices,
+                metadata.sequence_lengths,
+                layer.scaling,
+            )
+            return output.reshape(q.shape[0], -1)
 
         batch, topk = topk_indices.shape
         sequence_lens = metadata.sequence_lengths
