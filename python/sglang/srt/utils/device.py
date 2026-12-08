@@ -111,6 +111,7 @@ __all__ = [
     "get_compiler_backend",
     "set_cuda_arch",
     "is_gfx95_supported",
+    "is_gfx90a_supported",
     "is_gfx942_supported",
     "is_gfx115_supported",
     "use_gfx115_kernels",
@@ -1383,6 +1384,16 @@ def is_gfx95_supported():
     if is_hip():
         gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
         return any(gfx in gcn_arch for gfx in ["gfx95"])
+    else:
+        return False
+
+
+@lru_cache(maxsize=1)
+def is_gfx90a_supported():
+    """Returns whether the current platform is AMD CDNA2 (gfx90a — MI210 / MI250 / MI250X)."""
+    if is_hip():
+        gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
+        return "gfx90a" in gcn_arch
     else:
         return False
 

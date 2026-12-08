@@ -59,7 +59,7 @@ sources = [
     "csrc/elementwise/pos_enc.cu",
 ]
 
-cxx_flags = ["-O3"]
+cxx_flags = ["-O3", "-std=c++20"]
 libraries = ["hiprtc", "amdhip64", "c10", "torch", "torch_python"]
 extra_link_args = ["-Wl,-rpath,$ORIGIN/../../torch/lib", f"-L/usr/lib/{arch}-linux-gnu"]
 
@@ -74,7 +74,7 @@ if torch.cuda.is_available():
 else:
     print(f"Warning: torch.cuda not available. Using default target: {amdgpu_target}")
 
-if amdgpu_target not in ["gfx942", "gfx950", "gfx1250"]:
+if amdgpu_target not in ["gfx90a", "gfx942", "gfx950", "gfx1250"]:
     print(
         f"Warning: Unsupported GPU architecture detected '{amdgpu_target}'. Expected 'gfx942', 'gfx950', or 'gfx1250'."
     )
@@ -89,7 +89,7 @@ fp8_macro = (
 #   (leaves room for static shared allocations in the kernel).
 # - gfx95x (MI350) and gfx1250: LDS is larger. Large dynamic budget wastes LDS
 #   and pins occupancy to 1 block/CU. Keep it small (40KB) for better occupancy.
-topk_dynamic_smem_bytes = 48 * 1024 if amdgpu_target == "gfx942" else 40 * 1024
+topk_dynamic_smem_bytes = 48 * 1024 if amdgpu_target in ("gfx90a", "gfx942") else 40 * 1024
 
 hipcc_flags = [
     "-DNDEBUG",
@@ -97,7 +97,7 @@ hipcc_flags = [
     "-O3",
     "-Xcompiler",
     "-fPIC",
-    "-std=c++17",
+    "-std=c++20",
     f"--amdgpu-target={amdgpu_target}",
     "-DENABLE_BF16",
     "-DENABLE_FP8",

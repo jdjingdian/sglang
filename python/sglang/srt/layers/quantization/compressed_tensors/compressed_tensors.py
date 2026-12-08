@@ -64,6 +64,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     NPUCompressedTensorsW4A8mxfp4MoE,
     NPUCompressedTensorsW4A16Int4DynamicMoE,
     NPUCompressedTensorsW8A8Int8,
+    CompressedTensorsW8A8Int8DynamicMoE,
     NPUCompressedTensorsW8A8Int8DynamicMoE,
     XPUCompressedTensorsW8A8Int8,
     XPUCompressedTensorsWNA16,
@@ -1167,10 +1168,8 @@ class CompressedTensorsConfig(QuantizationConfig):
                 logger.info_once("Using CompressedTensorsW8A8Int8MoE (SAIL)")
                 return CompressedTensorsW8A8Int8MoE(weight_quant, input_quant)
             else:
-                raise NotImplementedError(
-                    "The W8A8Int8 Fused MoE scheme is implemented only for "
-                    "NPU and SAIL for now."
-                )
+                logger.info_once("Using CompressedTensorsW8A8Int8DynamicMoE (Triton)")
+                return CompressedTensorsW8A8Int8DynamicMoE(weight_quant, input_quant)
         elif self._is_wint4afp8(weight_quant, input_quant):
             # On NPU prefer the dedicated NPU W4A8Int8 path when activations are INT8.
             if _is_npu and self._is_dynamic_token_w4a8(weight_quant, input_quant):
