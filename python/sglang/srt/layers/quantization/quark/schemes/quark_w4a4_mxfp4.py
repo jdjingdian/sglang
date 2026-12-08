@@ -161,7 +161,8 @@ def _dequant_mxfp4_to_bf16(
     return w.to(torch.bfloat16)
 
 
-if _is_hip:
+_use_aiter = _is_hip and envs.SGLANG_USE_AITER.get()
+if _use_aiter:
     from aiter import gemm_a4w4 as _gemm_a4w4_orig
     from aiter import per_1x32_f4_quant_hip as _per_1x32_f4_quant_hip_orig
     from aiter.ops.shuffle import shuffle_weight
