@@ -3616,6 +3616,8 @@ class OpenAIServingChat(OpenAIServingBase):
             request.skip_special_tokens = False
         elif self.reasoning_parser == "gigachat4" and request.separate_reasoning:
             request.skip_special_tokens = False
+        elif self.reasoning_parser == "qwen4":
+            request.skip_special_tokens = False
 
     def supports_native_reasoning_history(self) -> bool:
         """Whether the chat encoder or template takes history as ``reasoning_content``
