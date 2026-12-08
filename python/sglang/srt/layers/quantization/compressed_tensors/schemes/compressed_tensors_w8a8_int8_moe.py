@@ -255,6 +255,52 @@ class CompressedTensorsW8A8Int8DynamicMoE(CompressedTensorsMoEScheme):
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        from sglang.srt.environ import envs
+        from sglang.srt.utils import is_hip
+
+        cfg = self.moe_runner_config
+        x = dispatch_output.hidden_states
+        topk_out = dispatch_output.topk_output
+        if (
+            is_hip()
+            and envs.SGLANG_HIP_MEGA_MOE_INT8.get()
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and 1 <= x.shape[0] <= 6
+            and x.is_contiguous()
+            and layer.w13_weight.is_contiguous()
+            and layer.w2_weight.is_contiguous()
+            and layer.w13_weight_scale.is_contiguous()
+            and layer.w2_weight_scale.is_contiguous()
+            and x.shape[1] % 512 == 0
+            and layer.w2_weight.shape[2] % 256 == 0
+            and cfg.activation == "silu"
+            and cfg.is_gated
+            and not cfg.no_combine
+            and not cfg.apply_router_weight_on_input
+            and (cfg.routed_scaling_factor is None or cfg.routed_scaling_factor == 1.0)
+            and cfg.num_experts is not None
+            and cfg.num_experts == cfg.num_local_experts
+            and cfg.gemm1_alpha is None
+            and cfg.gemm1_clamp_limit is None
+            and cfg.swiglu_limit is None
+        ):
+            from sglang.kernels.ops.moe.mega_moe_hip import hip_mega_moe_int8_forward
+            from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
+
+            out = hip_mega_moe_int8_forward(
+                x,
+                layer.w13_weight,
+                layer.w13_weight_scale,
+                layer.w2_weight,
+                layer.w2_weight_scale,
+                topk_out.topk_ids.contiguous(),
+                topk_out.topk_weights.contiguous(),
+                inplace=cfg.inplace,
+            )
+            return StandardCombineInput(hidden_states=out)
+
         from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 
         quant_info = TritonMoeQuantInfo(
