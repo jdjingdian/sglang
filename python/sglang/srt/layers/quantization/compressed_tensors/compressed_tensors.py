@@ -1033,6 +1033,7 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         weight_quant = scheme_dict.get("weights")
         input_quant = scheme_dict.get("input_activations")
+        scheme_format = scheme_dict.get("format")
 
         # MXFP4 MoE on NPU is served by NPUCompressedTensorsW4A8mxfp4MoE. Detect
         # it before the WNA16 branch: MXFP4 weights are FP4 (float) group-32 so
@@ -1059,7 +1060,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                         )
                     logger.info_once("Using CompressedTensorsWNA16TritonMoE (ROCm)")
                     return CompressedTensorsWNA16TritonMoE(
-                        self, weight_quant=weight_quant
+                        self, weight_quant=weight_quant, scheme_format=scheme_format
                     )
                 else:
                     moe_backend = get_moe_runner_backend()

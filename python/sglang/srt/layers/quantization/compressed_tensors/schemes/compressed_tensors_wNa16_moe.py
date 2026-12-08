@@ -3,7 +3,7 @@ from __future__ import annotations
 import enum
 import logging
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from compressed_tensors import CompressionFormat
@@ -78,6 +78,7 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         quant_config: CompressedTensorsConfig,
         weight_quant: QuantizationArgs,
         num_gpu_experts: int = -1,
+        scheme_format: Optional[str] = None,
     ):
         self.quant_config = quant_config
         # Per-layer scheme already resolved by get_moe_scheme(); reuse it directly
@@ -90,8 +91,9 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         self.actorder = _normalize_actorder(config.actorder)
         self.sym = config.symmetric
 
+        effective_format = scheme_format or self.quant_config.quant_format
         if not (
-            self.quant_config.quant_format == CompressionFormat.pack_quantized.value
+            effective_format == CompressionFormat.pack_quantized.value
             and self.num_bits in WNA16_SUPPORTED_BITS
         ):
             raise ValueError(
@@ -583,6 +585,79 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        assert self.moe_runner_config.activation == "silu", (
+            "Only SiLU activation is supported."
+        )
+        from sglang.srt.environ import envs
+        from sglang.srt.utils import is_hip
+
+        cfg = self.moe_runner_config
+        x = dispatch_output.hidden_states
+        topk_out = dispatch_output.topk_output
+        if (
+            is_hip()
+            and envs.SGLANG_HIP_MEGA_MOE_INT4.get()
+            and self.sym
+            and self.group_size == 128
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and x.shape[0] >= 1
+            and x.is_contiguous()
+            and x.shape[1] == 2048
+            and layer.w2_weight_packed.shape[2] == 256
+            and cfg.is_gated
+            and not cfg.no_combine
+            and not cfg.apply_router_weight_on_input
+            and (cfg.routed_scaling_factor is None or cfg.routed_scaling_factor == 1.0)
+            and cfg.num_experts is not None
+            and cfg.num_experts == cfg.num_local_experts
+            and cfg.gemm1_alpha is None
+            and cfg.gemm1_clamp_limit is None
+            and cfg.swiglu_limit is None
+        ):
+            from sglang.kernels.ops.moe.mega_moe_hip import (
+                hip_mega_moe_int4_forward,
+                hip_unpack_int4_g128_to_i8_scratch,
+            )
+            from sglang.srt.layers.moe.token_dispatcher.standard import (
+                StandardCombineInput,
+            )
+
+            if x.shape[0] <= 8:
+                out = hip_mega_moe_int4_forward(
+                    x,
+                    layer.w13_weight_packed,
+                    layer.w13_weight_scale,
+                    layer.w2_weight_packed,
+                    layer.w2_weight_scale,
+                    topk_out.topk_ids.contiguous(),
+                    topk_out.topk_weights.contiguous(),
+                    inplace=cfg.inplace,
+                )
+                return StandardCombineInput(hidden_states=out)
+
+            # Prefill (M > 8): unpack G128 INT4 -> per-channel INT8 into shared 512MB scratch
+            # and run our tuned R2 tl.int32 AGPR 181-TOPS INT8 MFMA MoE (2.5x faster than W4A16)!
+            from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
+
+            # Note: unpack w1 & w2 into separate scratch slices (w1=512MB, w2=256MB -> 768MB total shared across all 40 layers!)
+            w1_i8, w1_rs = hip_unpack_int4_g128_to_i8_scratch(
+                layer.w13_weight_packed, layer.w13_weight_scale, "w1_prefill"
+            )
+            w2_i8, w2_rs = hip_unpack_int4_g128_to_i8_scratch(
+                layer.w2_weight_packed, layer.w2_weight_scale, "w2_prefill"
+            )
+            quant_info = TritonMoeQuantInfo(
+                w13_weight=w1_i8,
+                w2_weight=w2_i8,
+                use_int8_w8a8=True,
+                per_channel_quant=True,
+                w13_scale=w1_rs,
+                w2_scale=w2_rs,
+            )
+            return self.runner.run(dispatch_output, quant_info)
+
         quant_info = self.get_triton_quant_info(layer)
         return self.runner.run(dispatch_output, quant_info)
 

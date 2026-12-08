@@ -20,7 +20,9 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsLinearScheme,
 )
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
-from sglang.srt.utils import is_cpu, is_cuda
+import triton
+import triton.language as tl
+from sglang.srt.utils import is_cpu, is_cuda, is_hip
 
 __all__ = [
     "CompressedTensorsW8A8Int8",
@@ -30,6 +32,198 @@ __all__ = [
 
 _is_cuda = is_cuda()
 _is_cpu = is_cpu()
+_is_hip = is_hip()
+
+
+@triton.jit
+def _hip_w8a16_dense_gemv_kernel(
+    x_ptr,
+    w_ptr,
+    ws_ptr,
+    y_ptr,
+    N,
+    K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    m = tl.program_id(1)
+    pid = tl.program_id(0)
+    n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = n < N
+    offs_k = tl.arange(0, BLOCK_K)
+    x_base = x_ptr + m.to(tl.int64) * K
+    w_base = w_ptr + n[:, None].to(tl.int64) * K
+    acc = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
+    for k0 in tl.static_range(0, K, BLOCK_K):
+        k = k0 + offs_k
+        xk = tl.load(x_base + k).to(tl.float32)
+        wk = tl.load(w_base + k[None, :], mask=mask_n[:, None], other=0).to(tl.float32)
+        acc += wk * xk[None, :]
+    ws = tl.load(ws_ptr + n, mask=mask_n, other=0.0).to(tl.float32)
+    out = tl.sum(acc, axis=1) * ws
+    tl.store(y_ptr + m.to(tl.int64) * N + n, out.to(y_ptr.dtype.element_ty), mask=mask_n)
+
+
+@triton.jit
+def _hip_w8a16_dense_smallm_bf16dot_kernel(
+    x_ptr,
+    w_ptr,
+    ws_ptr,
+    y_ptr,
+    M,
+    N,
+    K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    offs_m = tl.arange(0, 16)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+    x_ptrs = x_ptr + offs_m[:, None].to(tl.int64) * K + offs_k[None, :]
+    w_ptrs = w_ptr + offs_n[None, :].to(tl.int64) * K + offs_k[:, None]
+    acc = tl.zeros((16, BLOCK_N), dtype=tl.float32)
+    for k0 in tl.static_range(0, K, BLOCK_K):
+        x_blk = tl.load(x_ptrs, mask=mask_m[:, None], other=0.0)
+        w_blk = tl.load(w_ptrs, mask=mask_n[None, :], other=0).to(tl.bfloat16)
+        acc = tl.dot(x_blk, w_blk, acc=acc)
+        x_ptrs += BLOCK_K
+        w_ptrs += BLOCK_K
+    ws = tl.load(ws_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+    out = (acc * ws[None, :]).to(y_ptr.dtype.element_ty)
+    tl.store(
+        y_ptr + offs_m[:, None].to(tl.int64) * N + offs_n[None, :],
+        out,
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
+@triton.jit
+def _hip_w8a8_dense_gemm_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    as_ptr,
+    bs_ptr,
+    M,
+    N,
+    K,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_m = tl.cdiv(M, BLOCK_M)
+    num_n = tl.cdiv(N, BLOCK_N)
+    num_in_g = GROUP_M * num_n
+    gid = pid // num_in_g
+    first_m = gid * GROUP_M
+    gs_m = min(num_m - first_m, GROUP_M)
+    pid_m = first_m + (pid % gs_m)
+    pid_n = (pid % num_in_g) // gs_m
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    a_ptrs = a_ptr + offs_m[:, None].to(tl.int64) * K + offs_k[None, :]
+    b_ptrs = b_ptr + offs_n[None, :].to(tl.int64) * K + offs_k[:, None]
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
+    for k0 in range(0, K, BLOCK_K):
+        a = tl.load(a_ptrs, mask=mask_m[:, None] & (k0 + offs_k[None, :] < K), other=0)
+        b = tl.load(b_ptrs, mask=mask_n[None, :] & (k0 + offs_k[:, None] < K), other=0)
+        acc = tl.dot(a, b, acc=acc)
+        a_ptrs += BLOCK_K
+        b_ptrs += BLOCK_K
+    a_s = tl.load(as_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+    b_s = tl.load(bs_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+    c = (acc.to(tl.float32) * (a_s[:, None] * b_s[None, :])).to(c_ptr.dtype.element_ty)
+    tl.store(
+        c_ptr + offs_m[:, None].to(tl.int64) * N + offs_n[None, :],
+        c,
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
+def _hip_apply_w8a8_int8_dense(
+    x: torch.Tensor,
+    w_kn: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: Optional[torch.Tensor],
+) -> torch.Tensor:
+    orig_shape = x.shape
+    x2 = x.reshape(-1, orig_shape[-1]).contiguous()
+    M, K = x2.shape
+    # w_kn is [K, N] transposed view of contiguous [N, K]
+    w_nk = w_kn.t()
+    if not w_nk.is_contiguous():
+        w_nk = w_nk.contiguous()
+    N = w_nk.shape[0]
+    ws = w_scale.reshape(-1).contiguous()
+    out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+
+    if (M == 1 or (M <= 8 and N < 4096)) and K % 256 == 0:
+        if K >= 4096:
+            bn, bk, nw = 4, 1024, 2
+        elif N >= 10000:
+            bn, bk, nw = 16, 256, 2
+        elif N >= 4096:
+            bn, bk, nw = 8, 256, 2
+        elif K == 512:
+            bn, bk, nw = 8, 256, 2
+        else:
+            bn, bk, nw = 4, min(1024, K), 4
+        _hip_w8a16_dense_gemv_kernel[(triton.cdiv(N, bn), M)](
+            x2, w_nk, ws, out, N, K=K, BLOCK_N=bn, BLOCK_K=bk, num_warps=nw, num_stages=1
+        )
+    elif M <= 16 and N >= 4096 and K % 128 == 0:
+        _hip_w8a16_dense_smallm_bf16dot_kernel[(triton.cdiv(N, 64),)](
+            x2,
+            w_nk,
+            ws,
+            out,
+            M,
+            N,
+            K=K,
+            BLOCK_N=64,
+            BLOCK_K=128,
+            num_warps=4,
+            num_stages=1,
+            matrix_instr_nonkdim=16,
+        )
+    else:
+        xq, xs = per_token_quant_int8(x2)
+        bm = 128 if M >= 128 else (64 if M >= 32 else 16)
+        bn = 128 if N >= 1024 else 64
+        bk = 128
+        nw = 8 if (bm >= 128 and bn >= 128) else 4
+        grid = (triton.cdiv(M, bm) * triton.cdiv(N, bn),)
+        _hip_w8a8_dense_gemm_kernel[grid](
+            xq,
+            w_nk,
+            out,
+            xs.reshape(-1),
+            ws,
+            M,
+            N,
+            K,
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=bk,
+            GROUP_M=8,
+            num_warps=nw,
+            num_stages=1,
+            matrix_instr_nonkdim=16,
+            kpack=2,
+        )
+    if bias is not None:
+        out.add_(bias)
+    return out.reshape(*orig_shape[:-1], N)
 if _is_cuda:
     from sgl_kernel import int8_scaled_mm
 
@@ -242,6 +436,9 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 x.dtype,
                 True,
             )
+
+        if _is_hip and x.is_cuda:
+            return _hip_apply_w8a8_int8_dense(x, layer.weight, layer.weight_scale, bias)
 
         x_q, x_scale = per_token_quant_int8(x)
 

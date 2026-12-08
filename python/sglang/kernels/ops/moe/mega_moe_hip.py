@@ -149,3 +149,107 @@ def hip_mega_moe_int8_forward(
         num_stages=1,
     )
     return out
+
+
+import ctypes
+import os
+
+_INT4_LIB = None
+_PREFILL_SCRATCH = {}
+
+
+def _get_int4_lib():
+    global _INT4_LIB
+    if _INT4_LIB is None:
+        src_dir = os.path.dirname(os.path.abspath(__file__))
+        hip_src = os.path.join(src_dir, "mega_moe_int4_hip.hip")
+        cache_dir = os.path.expanduser("~/.cache/sglang-rocm102")
+        os.makedirs(cache_dir, exist_ok=True)
+        so_path = os.path.join(cache_dir, "libmega_moe_int4_gfx90a.so")
+        if (not os.path.exists(so_path)) or (
+            os.path.exists(hip_src) and os.path.getmtime(hip_src) > os.path.getmtime(so_path)
+        ):
+            import subprocess
+            subprocess.check_call(
+                ["hipcc", "-O3", "--offload-arch=gfx90a", "-shared", "-fPIC", hip_src, "-o", so_path]
+            )
+        lib = ctypes.CDLL(so_path)
+        lib.launch_mega_moe_int4_sdot4.argtypes = (
+            [ctypes.c_void_p] * 13 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+        )
+        lib.launch_unpack_int4_to_i8.argtypes = (
+            [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+        )
+        _INT4_LIB = lib
+    return _INT4_LIB
+
+
+def hip_mega_moe_int4_forward(
+    x: torch.Tensor,
+    w1_u8: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_u8: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    inplace: bool = False,
+) -> torch.Tensor:
+    """SWAR sdot4 HIP Mega MoE for G128 symmetric INT4 on MI210 (1 <= M <= 8)."""
+    M, K = x.shape
+    I = w2_u8.shape[2] * 2
+    TOPK = topk_ids.shape[1]
+    dev = x.device
+    x_eo = torch.empty((M, K // 4), dtype=torch.int32, device=dev)
+    x_sc = torch.empty((M, K // 128), dtype=torch.float32, device=dev)
+    inter = torch.empty((M, TOPK, I), dtype=torch.bfloat16, device=dev)
+    inter_eo = torch.empty((M * TOPK, I // 4), dtype=torch.int32, device=dev)
+    inter_sc = torch.empty((M * TOPK, I // 128), dtype=torch.float32, device=dev)
+    out = x if inplace else torch.empty((M, K), dtype=torch.bfloat16, device=dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    lib = _get_int4_lib()
+    lib.launch_mega_moe_int4_sdot4(
+        x.data_ptr(),
+        w1_u8.data_ptr(),
+        w1_scale.data_ptr(),
+        w2_u8.data_ptr(),
+        w2_scale.data_ptr(),
+        topk_ids.data_ptr(),
+        topk_weights.data_ptr(),
+        x_eo.data_ptr(),
+        x_sc.data_ptr(),
+        inter.data_ptr(),
+        inter_eo.data_ptr(),
+        inter_sc.data_ptr(),
+        out.data_ptr(),
+        M,
+        K,
+        I,
+        TOPK,
+        stream,
+    )
+    return out
+
+
+def hip_unpack_int4_g128_to_i8_scratch(
+    w_u8: torch.Tensor,
+    w_scale: torch.Tensor,
+    tag: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Unpack [E, N, K//2] uint8 G128 -> shared reusable [E, N, K] int8 + [E, N, 1] fp32."""
+    E, N, K2 = w_u8.shape
+    K = K2 * 2
+    dev = w_u8.device
+    key = (dev, tag, E, N, K)
+    bufs = _PREFILL_SCRATCH.get(key)
+    if bufs is None:
+        # Dedicated reusable scratch per tag (w1_prefill=512MB, w2_prefill=256MB, shared across all 40 layers)
+        w_i8 = torch.empty((E, N, K), dtype=torch.int8, device=dev)
+        row_s = torch.empty((E, N, 1), dtype=torch.float32, device=dev)
+        bufs = (w_i8, row_s)
+        _PREFILL_SCRATCH[key] = bufs
+    w_i8, row_s = bufs
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    _get_int4_lib().launch_unpack_int4_to_i8(
+        w_u8.data_ptr(), w_scale.data_ptr(), w_i8.data_ptr(), row_s.data_ptr(), E, N, K, stream
+    )
+    return w_i8, row_s

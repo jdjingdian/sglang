@@ -372,6 +372,7 @@ class Envs:
     # Fast Triton M=1 BF16 GEMV for skinny linear layers (N <= 2048) on HIP.
     SGLANG_HIP_SKINNY_GEMV = EnvBool(True)
     SGLANG_HIP_MEGA_MOE_INT8 = EnvBool(True)
+    SGLANG_HIP_MEGA_MOE_INT4 = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
