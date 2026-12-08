@@ -367,6 +367,8 @@ class Envs:
     # compressed blocks across adjacent query rows (MR = 2*8 = 16 fills 100% of
     # CDNA2 16-row MFMA and cuts K/V HBM reads by ~45%).
     SGLANG_QSA_HIP_UNION_PREFILL = EnvBool(True)
+    # Bit-exact Triton FP4 fake-quant round-trip for Qwen4 compressed KV on HIP.
+    SGLANG_QWEN4_TRITON_KV_FP4_FQ = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device

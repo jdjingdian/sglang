@@ -16,7 +16,16 @@ import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
-from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
+from sglang.kernels.ops.quantization.fp4_fake_quant import (
+    fake_quant_compressed_kv,
+    fake_quant_compressed_kv_pair_triton,
+    fake_quant_compressed_kv_triton,
+)
+from sglang.srt.configs.qwen4_exp import (
+    QWEN4_MODEL_TYPES,
+    Qwen4ExpConfig,
+    Qwen4ExpTextConfig,
+)
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -110,10 +119,11 @@ from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
     get_forward,
     get_memory,
+    get_model,
     get_parallel,
     linear_attn_parallel_group,
 )
-from sglang.srt.utils import is_cuda, is_npu, logger
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu, logger
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -1602,7 +1612,6 @@ class Qwen4ExpPLELayer(nn.Module):
 
         fused_gate_reduce = (
             self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
             and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
         )
         if fused_gate_reduce:
@@ -1718,6 +1727,39 @@ class _HCNorms:
     next_norm: Optional[GroupedGemmaRMSNorm]
     ffn_input: Optional[torch.Tensor] = None
     output: Optional[torch.Tensor] = None
+
+
+def _fused_kv_fp4_supported(x: torch.Tensor, head_dim: int) -> bool:
+    if not x.is_cuda or head_dim & (head_dim - 1) or head_dim % 16:
+        return False
+    if _is_cuda:
+        return torch.cuda.get_device_capability(x.device) >= (8, 9)
+    return is_gfx95_supported()
+
+
+def _kv_fp4_round_trip(x: torch.Tensor, head_dim: int) -> torch.Tensor:
+    if not _fused_kv_fp4_supported(x, head_dim):
+        if (
+            is_hip()
+            and envs.SGLANG_QWEN4_TRITON_KV_FP4_FQ.get()
+            and x.is_cuda
+            and x.is_contiguous()
+            and head_dim % 16 == 0
+            and (head_dim & (head_dim - 1)) == 0
+            and x.numel() % head_dim == 0
+        ):
+            return fake_quant_compressed_kv_triton(x, head_dim)
+        return fake_quant_compressed_kv(x)
+    from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
+        rope_tail_fake_quant_fp4,
+    )
+
+    return rope_tail_fake_quant_fp4(
+        x.view(x.shape[0], x.shape[1] // head_dim, head_dim),
+        None,
+        0,
+        compressed_kv=True,
+    ).view(x.shape)
 
 
 def _has_ple(layer_id, config) -> bool:
@@ -2109,6 +2151,10 @@ class Qwen4ExpAttentionDecoderLayer(
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
 
         self.is_qsa = is_qwen_qsa(config)
+        self.kv_fp4_quant = (
+            getattr(config, "source_model_type", None) in QWEN4_MODEL_TYPES
+            and get_model().kv_cache_dtype != "fp4_e4m3_block16"
+        )
         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
         self._qsa_prefill_topk_bridges: list = []
         if self.is_qsa:
@@ -2224,6 +2270,25 @@ class Qwen4ExpAttentionDecoderLayer(
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
+        if self.kv_fp4_quant:
+            if (
+                is_hip()
+                and not is_gfx95_supported()
+                and envs.SGLANG_QWEN4_TRITON_KV_FP4_FQ.get()
+                and k.is_cuda
+                and v.is_cuda
+                and k.shape == v.shape
+                and k.dtype == v.dtype
+                and k.is_contiguous()
+                and v.is_contiguous()
+                and self.head_dim % 16 == 0
+                and (self.head_dim & (self.head_dim - 1)) == 0
+                and k.numel() % self.head_dim == 0
+            ):
+                k, v = fake_quant_compressed_kv_pair_triton(k, v, self.head_dim)
+            else:
+                k = _kv_fp4_round_trip(k, self.head_dim)
+                v = _kv_fp4_round_trip(v, self.head_dim)
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):

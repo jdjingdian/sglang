@@ -265,6 +265,16 @@ class MRotaryEmbedding(RotaryEmbedding):
         self._match_cos_sin_cache_dtype(query)
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
+        if (
+            _is_hip
+            and self.mrope_section
+            and fused_set_kv_buffer_arg is None
+            and positions.ndim == 1
+            and positions.is_contiguous()
+            and query.ndim == 2
+            and key.ndim == 2
+        ):
+            return self.forward_triton(positions.unsqueeze(0).expand(3, -1), query, key)
         return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
 
     def forward_triton(
