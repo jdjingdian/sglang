@@ -550,7 +550,12 @@ def fused_moe_kernel(
     # We accumulate into a `[BLOCK_SIZE_M, BLOCK_SIZE_N]` block
     # of fp32 values for higher accuracy.
     # `accumulator` will be converted back to fp16 after the loop.
-    if swap_ab:
+    if use_int8_w8a8 and (group_k == 0 or group_n == 0):
+        if swap_ab:
+            accumulator = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.int32)
+        else:
+            accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.int32)
+    elif swap_ab:
         accumulator = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.float32)
     else:
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
@@ -612,6 +617,8 @@ def fused_moe_kernel(
                     if swap_ab:
                         a, b = tl.trans(b, (1, 0)), tl.trans(a, (1, 0))
                     accumulator = tl.dot(a, b, acc=accumulator)
+                elif use_int8_w8a8:
+                    accumulator = tl.dot(a, b, acc=accumulator)
                 else:
                     accumulator += tl.dot(a, b)
         else:
@@ -629,7 +636,10 @@ def fused_moe_kernel(
         accumulator *= b_scale
     elif use_fp8_w8a8 or use_int8_w8a8:
         if group_k == 0 or group_n == 0:
-            accumulator *= a_scale * b_scale
+            if use_int8_w8a8:
+                accumulator = accumulator.to(tl.float32) * (a_scale * b_scale)
+            else:
+                accumulator *= a_scale * b_scale
 
     if bias_ptr is not None:
         accumulator += bias
