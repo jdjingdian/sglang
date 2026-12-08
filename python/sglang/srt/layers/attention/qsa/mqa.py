@@ -3,6 +3,7 @@ the torch implementations are the fallback and the reference."""
 
 import functools
 import math
+import os
 from typing import Optional
 
 import torch
@@ -30,6 +31,45 @@ except ImportError:
     tilelang = None
     T = None
     HAS_TILELANG = False
+
+try:
+    from sglang.srt.layers.attention.qsa.triton_mqa import (
+        triton_qsa_mqa_decode,
+        triton_qsa_mqa_prefill,
+        triton_qsa_mqa_prefill_relative,
+    )
+
+    HAS_TRITON_MQA = True
+except ImportError:
+    triton_qsa_mqa_decode = None
+    triton_qsa_mqa_prefill = None
+    triton_qsa_mqa_prefill_relative = None
+    HAS_TRITON_MQA = False
+
+
+def _triton_mqa_enabled() -> bool:
+    """``SGLANG_QSA_TRITON_MQA=0`` restores the eager torch MQA path (A/B and
+    rollback); the Triton kernels are used whenever TileLang is unavailable."""
+    return os.environ.get("SGLANG_QSA_TRITON_MQA", "1") == "1"
+
+
+def _use_triton_mqa(q: torch.Tensor, k_or_cache: torch.Tensor) -> bool:
+    """The Triton MQA kernels score BF16 operands with BF16 MFMA dots; anything
+    else (NPU, CPU tensors, FP8 caches) keeps the reference path."""
+    return (
+        _triton_mqa_enabled()
+        and HAS_TRITON_MQA
+        and not _is_npu
+        and q.is_cuda
+        and q.dtype == torch.bfloat16
+        and k_or_cache.dtype == torch.bfloat16
+    )
+
+
+def _use_triton_mqa_env() -> bool:
+    """Whether the Triton MQA path is enabled here, for callers that choose the
+    request-relative prefill layout (no operand check, the caller has none)."""
+    return _triton_mqa_enabled() and HAS_TRITON_MQA and not _is_npu
 
 
 def _validate_q(q: torch.Tensor) -> None:
@@ -839,6 +879,8 @@ def qsa_mqa_prefill(
         return qsa_mqa_packed(q, k, row_starts, row_ends)
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+    if _use_triton_mqa(q, k):
+        return triton_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
     return torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
 
 
@@ -853,6 +895,10 @@ def qsa_mqa_prefill_relative(
     """Request-relative prefill scoring; see ``tilelang_qsa_mqa_prefill_relative``."""
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill_relative(
+            q, k, row_starts, row_ends, width, score_scale
+        )
+    if _use_triton_mqa(q, k):
+        return triton_qsa_mqa_prefill_relative(
             q, k, row_starts, row_ends, width, score_scale
         )
     return torch_qsa_mqa_prefill_relative(
@@ -890,6 +936,16 @@ def qsa_mqa_decode(
             rows_per_request=rows_per_request,
             num_query_heads=num_query_heads,
         )
+    if _use_triton_mqa(q, k_cache):
+        return triton_qsa_mqa_decode(
+            q,
+            k_cache,
+            page_table,
+            context_lens,
+            max_model_len,
+            score_scale,
+            min_scored_len=min_scored_len,
+        )
     return torch_qsa_mqa_decode(
         q, k_cache, page_table, context_lens, max_model_len, score_scale
     )
@@ -897,6 +953,7 @@ def qsa_mqa_decode(
 
 __all__ = [
     "HAS_TILELANG",
+    "HAS_TRITON_MQA",
     "qsa_mqa_decode",
     "qsa_mqa_prefill",
     "qsa_mqa_prefill_relative",
@@ -906,4 +963,7 @@ __all__ = [
     "torch_qsa_mqa_decode",
     "torch_qsa_mqa_prefill",
     "torch_qsa_mqa_prefill_relative",
+    "triton_qsa_mqa_decode",
+    "triton_qsa_mqa_prefill",
+    "triton_qsa_mqa_prefill_relative",
 ]
