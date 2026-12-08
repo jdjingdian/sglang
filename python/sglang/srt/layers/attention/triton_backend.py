@@ -323,7 +323,7 @@ class TritonAttnBackend(AttentionBackend):
             is_hip=_is_hip,
         )
         self.dcp_rank = get_parallel().attn_dcp_rank if self.dcp_size > 1 else 0
-        if is_gfx95_supported() and model_runner.is_draft_worker:
+        if _is_hip and model_runner.is_draft_worker:
             from sglang.srt.layers.attention.triton_draft_hip import init_draft_backend
 
             init_draft_backend(self, model_runner)

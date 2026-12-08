@@ -79,6 +79,12 @@ _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
 _is_gfx95 = is_hip() and is_gfx95_supported()
+if is_hip():
+    from sglang.kernels.ops.speculative.dflash_grouped_conv import (
+        conv_applies,
+        conv_finish_add_rmsnorm,
+        conv_prepare,
+    )
 if muse_gfx95_like:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
         rowmajor_gemm,
@@ -86,11 +92,6 @@ if muse_gfx95_like:
         rowmajor_gemm_partials,
     )
     from sglang.kernels.ops.speculative.dflash_candidates import MAX_PACKED_ID
-    from sglang.kernels.ops.speculative.dflash_grouped_conv import (
-        conv_applies,
-        conv_finish_add_rmsnorm,
-        conv_prepare,
-    )
 
 # MI355X, TP4 Muse Spark draft (SGLANG_ROCM_MUSE_DFLASH_DENSE): the QKV [2560, 8192], MLP down [8192, 7168] and
 # gate/up [14336, 8192] weights on the row-major split-K GEMM at the widths it is tuned for (the ROW_MAJOR table);
@@ -766,7 +767,7 @@ class DFlashGroupedConv(nn.Module):
         )
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV): the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
-        self.fused = muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
+        self.fused = is_hip() and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:
         return self.fused and conv_applies(
@@ -777,8 +778,8 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
-        # NVIDIA only: the Triton kernel is not validated on ROCm.
-        if _is_cuda and hidden_states.is_cuda and hidden_states.dim() == 2:
+        # NVIDIA and ROCm HIP Triton grouped conv kernel.
+        if (_is_cuda or is_hip()) and hidden_states.is_cuda and hidden_states.dim() == 2:
             return dflash_grouped_conv(
                 hidden_states=hidden_states,
                 delta=delta,
@@ -805,7 +806,7 @@ class DFlashGroupedConv(nn.Module):
     def prepare(self, hidden_states: torch.Tensor):
         if self._fused_applies(hidden_states):
             weight = self.kernel_projection.weight
-            if rowmajor_gemm_applies(hidden_states, weight):
+            if muse_gfx95_like and rowmajor_gemm_applies(hidden_states, weight):
                 projection = rowmajor_gemm_partials(hidden_states, weight)
             else:
                 projection = self.kernel_projection(hidden_states)[0]

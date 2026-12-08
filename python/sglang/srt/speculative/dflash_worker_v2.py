@@ -884,10 +884,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._aux_graphs = {}
         self._mamba_commit_buffers = None
         self._use_commit_metadata = (
-            is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
+            (is_cuda() or is_hip()) and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
         )
         self._use_aux_graph = (
-            is_cuda()
+            (is_cuda() or is_hip())
             and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
             and self.lilicorr is None
             and envs.SGLANG_OPT_DFLASH_AUX_GRAPH.get()
@@ -1212,7 +1212,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "device graph capture.",
                     type(current_platform).__name__,
                 )
-            if (is_cuda() or is_gfx95_supported()) and capture_decode_cuda_graph:
+            if (is_cuda() or is_hip()) and capture_decode_cuda_graph:
                 available_mem = self._tp_sync.available_memory_gb(
                     SpecTpSyncSite.DFLASH_MEM,
                     self.device,
@@ -1301,10 +1301,10 @@ class DFlashWorkerV2(BaseSpecWorker):
     def prewarm_sampling(self) -> SamplingPrewarmResult:
         """Rehearse the non-greedy verify path so an undersized graph-pool
         borrow surfaces at startup rather than under traffic."""
-        # gfx950 prewarms the sampler without graph-pool borrowing; KV is sized before capture.
+        # ROCm prewarms the sampler without graph-pool borrowing; KV is sized before capture.
         if (
             not self._hosts_draft
-            or not (is_cuda() or is_gfx95_supported())
+            or not (is_cuda() or is_hip())
             or not is_dflash_sampling_verify_available()
         ):
             return self.model_runner.prewarm_sampling()
