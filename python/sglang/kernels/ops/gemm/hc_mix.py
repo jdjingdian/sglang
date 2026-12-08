@@ -14,9 +14,10 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_hip, is_npu
 
 _is_npu = is_npu()
+_is_hip = is_hip()
 
 _FUSED_MIX_MAX_ROWS = 16
 
@@ -163,12 +164,296 @@ def _deterministic_inference() -> bool:
     return bool(exec_cfg.deterministic.enable_deterministic_inference)
 
 
+
+
+@triton.jit
+def _hc_mix_down_hip_m1_kernel(
+    x_ptr,
+    w_down_ptr,
+    t_ptr,
+    K,
+    LOWRANK,
+    inv_hc,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Barrier-free, atomic-free M=1 down projection + SiLU for HIP (CDNA2)."""
+    pid = tl.program_id(0)
+    n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = n < LOWRANK
+    offs_k = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        k = k0 + offs_k
+        x = tl.load(x_ptr + k).to(tl.float32)
+        w = tl.load(
+            w_down_ptr + n[:, None] * K + k[None, :],
+            mask=mask_n[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        acc += tl.sum(w * x[None, :], axis=1)
+    a = acc * inv_hc
+    t = (a * tl.sigmoid(a)).to(t_ptr.dtype.element_ty)
+    tl.store(t_ptr + n, t, mask=mask_n)
+
+
+@triton.jit
+def _hc_mix_down_hip_mfma_kernel(
+    x_ptr,
+    w_down_ptr,
+    partial_ptr,
+    K,
+    LOWRANK,
+    num_rows,
+    K_PER_SPLIT: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Split-K pure-MFMA down projection for 1 < rows <= 16 (zero atomics, zero barriers)."""
+    pid_n = tl.program_id(0)
+    pid_sk = tl.program_id(1)
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_m = offs_m < num_rows
+    mask_n = offs_n < LOWRANK
+    offs_k = tl.arange(0, BLOCK_K)
+    k_start = pid_sk * K_PER_SPLIT
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K_PER_SPLIT, BLOCK_K):
+        k = k_start + k0 + offs_k
+        mask_k = k < K
+        x = tl.load(
+            x_ptr + offs_m[:, None] * K + k[None, :],
+            mask=mask_m[:, None] & mask_k[None, :],
+            other=0.0,
+        )
+        w = tl.load(
+            w_down_ptr + offs_n[:, None] * K + k[None, :],
+            mask=mask_n[:, None] & mask_k[None, :],
+            other=0.0,
+        )
+        acc = tl.dot(x, tl.trans(w), acc)
+    tl.store(
+        partial_ptr
+        + pid_sk * (BLOCK_M * LOWRANK)
+        + offs_m[:, None] * LOWRANK
+        + offs_n[None, :],
+        acc,
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
+@triton.jit
+def _hc_mix_up_hip_m1_kernel(
+    t_ptr,
+    w_up_ptr,
+    x_ptr,
+    out_ptr,
+    LOWRANK,
+    HS,
+    inv_hc,
+    HC: tl.constexpr,
+    BLOCK_J: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """Barrier-free M=1 fused up projection + sigmoid gate + branch mean for HIP."""
+    pid = tl.program_id(0)
+    j = pid * BLOCK_J + tl.arange(0, BLOCK_J)
+    mask_j = j < HS
+    offs_r = tl.arange(0, BLOCK_R)
+    acc = tl.zeros((BLOCK_J,), dtype=tl.float32)
+    if LOWRANK <= BLOCK_R:
+        mask_r = offs_r < LOWRANK
+        t_vec = tl.load(t_ptr + offs_r, mask=mask_r, other=0.0).to(tl.float32)
+        for c in tl.static_range(HC):
+            w = tl.load(
+                w_up_ptr + (c * HS + j)[:, None] * LOWRANK + offs_r[None, :],
+                mask=mask_j[:, None] & mask_r[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            logits = tl.sum(w * t_vec[None, :], axis=1)
+            xg = tl.load(x_ptr + c * HS + j, mask=mask_j, other=0.0).to(tl.float32)
+            acc += tl.sigmoid(logits) * xg
+    else:
+        for c in tl.static_range(HC):
+            logits = tl.zeros((BLOCK_J,), dtype=tl.float32)
+            for r0 in range(0, LOWRANK, BLOCK_R):
+                r = r0 + offs_r
+                mask_r = r < LOWRANK
+                t_vec = tl.load(t_ptr + r, mask=mask_r, other=0.0).to(tl.float32)
+                w = tl.load(
+                    w_up_ptr + (c * HS + j)[:, None] * LOWRANK + r[None, :],
+                    mask=mask_j[:, None] & mask_r[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                logits += tl.sum(w * t_vec[None, :], axis=1)
+            xg = tl.load(x_ptr + c * HS + j, mask=mask_j, other=0.0).to(tl.float32)
+            acc += tl.sigmoid(logits) * xg
+    tl.store(out_ptr + j, (acc * inv_hc).to(out_ptr.dtype.element_ty), mask=mask_j)
+
+
+@triton.jit
+def _hc_mix_up_hip_mfma_kernel(
+    partial_ptr,
+    w_up_ptr,
+    x_ptr,
+    out_ptr,
+    LOWRANK,
+    HS,
+    num_rows,
+    inv_hc,
+    HC: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_J: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """Reduce Split-K partials + SiLU + pure-MFMA up projection + sigmoid gate + mean."""
+    pid = tl.program_id(0)
+    j = pid * BLOCK_J + tl.arange(0, BLOCK_J)
+    mask_j = j < HS
+    offs_m = tl.arange(0, BLOCK_M)
+    mask_m = offs_m < num_rows
+    offs_r = tl.arange(0, BLOCK_R)
+    acc = tl.zeros((BLOCK_M, BLOCK_J), dtype=tl.float32)
+    for c in tl.static_range(HC):
+        logits = tl.zeros((BLOCK_M, BLOCK_J), dtype=tl.float32)
+        for r0 in range(0, LOWRANK, BLOCK_R):
+            r = r0 + offs_r
+            mask_r = r < LOWRANK
+            t_sum = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
+            for sk in tl.static_range(SPLIT_K):
+                t_sum += tl.load(
+                    partial_ptr
+                    + sk * (BLOCK_M * LOWRANK)
+                    + offs_m[:, None] * LOWRANK
+                    + r[None, :],
+                    mask=mask_m[:, None] & mask_r[None, :],
+                    other=0.0,
+                )
+            a = t_sum * inv_hc
+            t = (a * tl.sigmoid(a)).to(x_ptr.dtype.element_ty)
+            w = tl.load(
+                w_up_ptr + (c * HS + j)[:, None] * LOWRANK + r[None, :],
+                mask=mask_j[:, None] & mask_r[None, :],
+                other=0.0,
+            )
+            logits = tl.dot(t, tl.trans(w), logits)
+        xg = tl.load(
+            x_ptr + offs_m[:, None] * (HC * HS) + c * HS + j[None, :],
+            mask=mask_m[:, None] & mask_j[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc += tl.sigmoid(logits) * xg
+    tl.store(
+        out_ptr + offs_m[:, None] * HS + j[None, :],
+        (acc * inv_hc).to(out_ptr.dtype.element_ty),
+        mask=mask_m[:, None] & mask_j[None, :],
+    )
+
+
+def _fused_hc_mix_hip(
+    hyper_input_normed: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    hc: int,
+    hs: int,
+    *,
+    down_bn: int = 2,
+    down_bk: int = 1024,
+    down_nw: int = 4,
+    up_bj: int = 8,
+    up_nw: int = 4,
+) -> torch.Tensor:
+    rows, k = hyper_input_normed.shape
+    lowrank = w_down.shape[0]
+    device = hyper_input_normed.device
+    out = torch.empty((rows, hs), dtype=hyper_input_normed.dtype, device=device)
+    if rows == 0:
+        return out
+    if rows == 1:
+        t_buf = torch.empty((1, lowrank), dtype=hyper_input_normed.dtype, device=device)
+        block_r = min(256, triton.next_power_of_2(lowrank))
+        _hc_mix_down_hip_m1_kernel[(triton.cdiv(lowrank, down_bn),)](
+            hyper_input_normed,
+            w_down,
+            t_buf,
+            k,
+            lowrank,
+            1.0 / hc,
+            BLOCK_N=down_bn,
+            BLOCK_K=down_bk,
+            num_warps=down_nw,
+            num_stages=1,
+        )
+        _hc_mix_up_hip_m1_kernel[(triton.cdiv(hs, up_bj),)](
+            t_buf,
+            w_up,
+            hyper_input_normed,
+            out,
+            lowrank,
+            hs,
+            1.0 / hc,
+            HC=hc,
+            BLOCK_J=up_bj,
+            BLOCK_R=block_r,
+            num_warps=up_nw,
+            num_stages=1,
+        )
+        return out
+
+    # Batched 1 < rows <= 16: pure MFMA Split-K down + fused reduce/SiLU/up (zero atomics!)
+    block_m = 16
+    block_n = 16
+    split_k = 8
+    k_per_split = triton.cdiv(k, split_k)
+    # Round k_per_split up to multiple of 128
+    k_per_split = triton.cdiv(k_per_split, 128) * 128
+    split_k = triton.cdiv(k, k_per_split)
+    partial = torch.empty((split_k, block_m, lowrank), dtype=torch.float32, device=device)
+    _hc_mix_down_hip_mfma_kernel[(triton.cdiv(lowrank, block_n), split_k)](
+        hyper_input_normed,
+        w_down,
+        partial,
+        k,
+        lowrank,
+        rows,
+        K_PER_SPLIT=k_per_split,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=128,
+        num_warps=4,
+        num_stages=1,
+    )
+    block_j = 16
+    block_r = min(128, triton.next_power_of_2(lowrank))
+    _hc_mix_up_hip_mfma_kernel[(triton.cdiv(hs, block_j),)](
+        partial,
+        w_up,
+        hyper_input_normed,
+        out,
+        lowrank,
+        hs,
+        rows,
+        1.0 / hc,
+        HC=hc,
+        SPLIT_K=split_k,
+        BLOCK_M=block_m,
+        BLOCK_J=block_j,
+        BLOCK_R=block_r,
+        num_warps=4,
+        num_stages=1,
+    )
+    return out
+
+
 def fused_hc_mix_supported(
     hyper_input_normed: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor
 ) -> bool:
-    # The persistent kernel accumulates the down projection with
-    # device-scope atomics, so summation order varies across replays.
-    if _deterministic_inference():
+    # The CUDA persistent kernel uses device-scope atomics, so skip when
+    # deterministic; the HIP 2-kernel path has no atomics and is deterministic.
+    if not _is_hip and _deterministic_inference():
         return False
     return (
         not _is_npu
@@ -192,6 +477,8 @@ def fused_hc_mix(
     hc: int,
     hs: int,
 ) -> torch.Tensor:
+    if _is_hip:
+        return _fused_hc_mix_hip(hyper_input_normed, w_down, w_up, hc, hs)
     rows, k = hyper_input_normed.shape
     lowrank = w_down.shape[0]
     rows_pad = 16
