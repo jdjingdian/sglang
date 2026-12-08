@@ -1,4 +1,6 @@
 from __future__ import annotations
+import triton
+import triton.language as tl
 
 import collections
 import logging
@@ -1045,6 +1047,85 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         return F.embedding(input_, layer.weight)
 
 
+
+
+@triton.jit
+def _hip_skinny_gemv_m1_bf16_kernel(
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    N,
+    K,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = n < N
+    offs_k = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        k = k0 + offs_k
+        mask_k = k < K
+        x = tl.load(x_ptr + k, mask=mask_k, other=0.0).to(tl.float32)
+        w = tl.load(
+            w_ptr + n[:, None] * K + k[None, :],
+            mask=mask_n[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc += tl.sum(w * x[None, :], axis=1)
+    tl.store(y_ptr + n, acc.to(y_ptr.dtype.element_ty), mask=mask_n)
+
+
+def hip_skinny_gemv_m1_bf16(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    N, K = w.shape
+    y = torch.empty((1, N), dtype=x.dtype, device=x.device)
+    bn = 1 if N <= 256 else 4
+    bk = min(1024, triton.next_power_of_2(K))
+    _hip_skinny_gemv_m1_bf16_kernel[(triton.cdiv(N, bn),)](
+        x, w, y, N, K, BLOCK_N=bn, BLOCK_K=bk, num_warps=4, num_stages=1
+    )
+    return y
+
+
+@triton.jit
+def _hip_shared_gate_sigmoid_mul_m1_kernel(
+    h_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < D
+    h = tl.load(h_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    g = tl.sigmoid(tl.sum(h * w, axis=0))
+    s = tl.load(s_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + offs, (g * s).to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def hip_fused_shared_gate_sigmoid_mul_m1(
+    hidden_states: torch.Tensor,
+    gate_weight: torch.Tensor,
+    shared_output: torch.Tensor,
+) -> torch.Tensor:
+    D = hidden_states.shape[1]
+    out = torch.empty_like(shared_output)
+    block_d = triton.next_power_of_2(D)
+    _hip_shared_gate_sigmoid_mul_m1_kernel[(1,)](
+        hidden_states,
+        gate_weight,
+        shared_output,
+        out,
+        D=D,
+        BLOCK_D=block_d,
+        num_warps=8 if block_d >= 2048 else 4,
+    )
+    return out
+
+
 class UnquantizedLinearMethod(LinearMethodBase):
     """Linear method without quantization."""
 
@@ -1107,6 +1188,23 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if (
+            _is_hip
+            and not _use_aiter
+            and bias is None
+            and envs.SGLANG_HIP_SKINNY_GEMV.get()
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and x.shape[0] == 1
+            and type(layer.weight.data) is torch.Tensor
+            and layer.weight.dtype == torch.bfloat16
+            and layer.weight.shape[0] <= 2048
+            and layer.weight.shape[1] <= 8192
+            and x.is_contiguous()
+            and layer.weight.is_contiguous()
+        ):
+            return hip_skinny_gemv_m1_bf16(x, layer.weight)
         # _skip_aiter_unquant marks deterministic mode; the TLX plan also varies with M.
         if (
             _use_tlx_gemm

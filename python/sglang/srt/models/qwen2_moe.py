@@ -590,12 +590,37 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         shared_output,
                     )
                 elif _is_hip:
-                    from sglang.kernels.ops.elementwise.elementwise import (
-                        sigmoid_gate_mul_broadcast,
-                    )
+                    if (
+                        envs.SGLANG_HIP_SKINNY_GEMV.get()
+                        and hidden_states.dim() == 2
+                        and hidden_states.shape[0] == 1
+                        and hidden_states.dtype == torch.bfloat16
+                        and shared_output.shape == hidden_states.shape
+                        and shared_output.dtype == torch.bfloat16
+                        and hidden_states.is_contiguous()
+                        and shared_output.is_contiguous()
+                        and isinstance(self.shared_expert_gate, torch.nn.Linear)
+                        and self.shared_expert_gate.bias is None
+                        and self.shared_expert_gate.weight.dtype == torch.bfloat16
+                        and self.shared_expert_gate.weight.shape == (1, hidden_states.shape[1])
+                        and self.shared_expert_gate.weight.is_contiguous()
+                    ):
+                        from sglang.srt.layers.quantization.unquant import (
+                            hip_fused_shared_gate_sigmoid_mul_m1,
+                        )
 
-                    gate = self.shared_expert_gate(hidden_states)
-                    shared_output = sigmoid_gate_mul_broadcast(shared_output, gate)
+                        shared_output = hip_fused_shared_gate_sigmoid_mul_m1(
+                            hidden_states,
+                            self.shared_expert_gate.weight,
+                            shared_output,
+                        )
+                    else:
+                        from sglang.kernels.ops.elementwise.elementwise import (
+                            sigmoid_gate_mul_broadcast,
+                        )
+
+                        gate = self.shared_expert_gate(hidden_states)
+                        shared_output = sigmoid_gate_mul_broadcast(shared_output, gate)
                 elif _is_npu:
                     from sgl_kernel_npu.operators.activation import (
                         fused_sigmoid_mul_broadcast,
