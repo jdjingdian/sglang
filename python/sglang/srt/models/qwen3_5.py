@@ -736,7 +736,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         BF16 parameters alias the packed rows. FP8 keeps the original layouts
         for the separate path and publishes its derived-cache update constraint.
         """
-        if not (_is_cuda or _use_aiter) or self._fused_in_proj_weight is not None:
+        if not (_is_cuda or _is_hip) or self._fused_in_proj_weight is not None:
             return
         if (
             _use_aiter

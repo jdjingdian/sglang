@@ -107,7 +107,51 @@ if _is_cuda:
 elif _is_xpu:
     from sgl_kernel import gelu_and_mul, gelu_tanh_and_mul, silu_and_mul
 elif _is_hip:
-    from sgl_kernel import gelu_and_mul, gelu_quick, gelu_tanh_and_mul, silu_and_mul
+    from sgl_kernel import (
+        gelu_and_mul,
+        gelu_quick,
+        gelu_tanh_and_mul,
+        silu_and_mul as _sgl_hip_silu_and_mul,
+    )
+    import triton as _triton
+    import triton.language as _tl
+
+    @_triton.jit
+    def _hip_small_m_silu_and_mul_kernel(
+        x_ptr, o_ptr, D: _tl.constexpr, BLOCK: _tl.constexpr
+    ):
+        row = _tl.program_id(0)
+        offs = _tl.program_id(1) * BLOCK + _tl.arange(0, BLOCK)
+        mask = offs < D
+        xr = x_ptr + row * (2 * D)
+        g = _tl.load(xr + offs, mask=mask, other=0.0).to(_tl.float32)
+        u = _tl.load(xr + D + offs, mask=mask, other=0.0).to(_tl.float32)
+        _tl.store(
+            o_ptr + row * D + offs,
+            (g * _tl.sigmoid(g) * u).to(o_ptr.dtype.element_ty),
+            mask=mask,
+        )
+
+    def silu_and_mul(input: torch.Tensor, out=None) -> torch.Tensor:
+        if out is None:
+            out = input.new_empty(*input.shape[:-1], input.shape[-1] // 2)
+        m = input.numel() // input.shape[-1]
+        d = out.shape[-1]
+        if (
+            input.is_cuda
+            and input.is_contiguous()
+            and out.is_contiguous()
+            and 1 <= m <= 16
+            and d >= 256
+            and d <= 4096
+            and d % 128 == 0
+        ):
+            _hip_small_m_silu_and_mul_kernel[(m, d // 128)](
+                input.view(m, 2 * d), out.view(m, d), D=d, BLOCK=128, num_warps=2
+            )
+            return out
+        _sgl_hip_silu_and_mul(input, out)
+        return out
 elif _is_musa:
     from sglang.srt.utils.patch_torch import register_fake_if_exists
 

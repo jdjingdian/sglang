@@ -760,6 +760,22 @@ def _bf16_gemm_dispatch_impl(
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
+    elif (
+        _is_hip
+        and not _use_aiter
+        and bias is None
+        and addend is None
+        and envs.SGLANG_HIP_SKINNY_GEMV.get()
+        and m == 1
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.shape[0] <= 16384
+        and weight.shape[1] <= 8192
+        and x.is_contiguous()
+        and weight.is_contiguous()
+    ):
+        return hip_skinny_gemv_m1_bf16(x.view(1, -1), weight).view(*x.shape[:-1], -1)
     elif addend is not None:
         # cuBLAS folds the addend in through the GEMM beta input;
         # a bias would need a third operand, so callers must exclude it.
@@ -1050,6 +1066,34 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
 
 
 @triton.jit
+def _hip_skinny_gemv_m1_bf16_aligned_kernel(
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    N,
+    K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = n < N
+    offs_k = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
+    for k0 in tl.static_range(0, K, BLOCK_K):
+        k = k0 + offs_k
+        x = tl.load(x_ptr + k).to(tl.float32)
+        w = tl.load(
+            w_ptr + n[:, None].to(tl.int64) * K + k[None, :],
+            mask=mask_n[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        acc += w * x[None, :]
+    out = tl.sum(acc, axis=1)
+    tl.store(y_ptr + n, out.to(y_ptr.dtype.element_ty), mask=mask_n)
+
+
+@triton.jit
 def _hip_skinny_gemv_m1_bf16_kernel(
     x_ptr,
     w_ptr,
@@ -1063,28 +1107,44 @@ def _hip_skinny_gemv_m1_bf16_kernel(
     n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
     mask_n = n < N
     offs_k = tl.arange(0, BLOCK_K)
-    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
     for k0 in range(0, K, BLOCK_K):
         k = k0 + offs_k
         mask_k = k < K
         x = tl.load(x_ptr + k, mask=mask_k, other=0.0).to(tl.float32)
         w = tl.load(
-            w_ptr + n[:, None] * K + k[None, :],
+            w_ptr + n[:, None].to(tl.int64) * K + k[None, :],
             mask=mask_n[:, None] & mask_k[None, :],
             other=0.0,
         ).to(tl.float32)
-        acc += tl.sum(w * x[None, :], axis=1)
-    tl.store(y_ptr + n, acc.to(y_ptr.dtype.element_ty), mask=mask_n)
+        acc += w * x[None, :]
+    out = tl.sum(acc, axis=1)
+    tl.store(y_ptr + n, out.to(y_ptr.dtype.element_ty), mask=mask_n)
 
 
 def hip_skinny_gemv_m1_bf16(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     N, K = w.shape
     y = torch.empty((1, N), dtype=x.dtype, device=x.device)
-    bn = 1 if N <= 256 else 4
-    bk = min(1024, triton.next_power_of_2(K))
-    _hip_skinny_gemv_m1_bf16_kernel[(triton.cdiv(N, bn),)](
-        x, w, y, N, K, BLOCK_N=bn, BLOCK_K=bk, num_warps=4, num_stages=1
-    )
+    if K >= 4096 and N >= 1024:
+        bn, bk, nw = 8, 256, 2
+    elif K == 512 and N >= 1024:
+        bn, bk, nw = 8, 512, 4
+    elif N <= 128:
+        bn, bk, nw = 1, min(512, triton.next_power_of_2(K)), 4
+    elif N <= 768:
+        bn, bk, nw = 2, min(1024, triton.next_power_of_2(K)), 2
+    elif N <= 1536:
+        bn, bk, nw = 4, min(1024, triton.next_power_of_2(K)), 4
+    else:
+        bn, bk, nw = 4, min(1024, triton.next_power_of_2(K)), 2
+    if K % bk == 0:
+        _hip_skinny_gemv_m1_bf16_aligned_kernel[(triton.cdiv(N, bn),)](
+            x, w, y, N, K=K, BLOCK_N=bn, BLOCK_K=bk, num_warps=nw, num_stages=1
+        )
+    else:
+        _hip_skinny_gemv_m1_bf16_kernel[(triton.cdiv(N, bn),)](
+            x, w, y, N, K, BLOCK_N=bn, BLOCK_K=bk, num_warps=nw, num_stages=1
+        )
     return y
 
 
@@ -1199,7 +1259,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and x.shape[0] == 1
             and type(layer.weight.data) is torch.Tensor
             and layer.weight.dtype == torch.bfloat16
-            and layer.weight.shape[0] <= 2048
+            and layer.weight.shape[0] <= 16384
             and layer.weight.shape[1] <= 8192
             and x.is_contiguous()
             and layer.weight.is_contiguous()

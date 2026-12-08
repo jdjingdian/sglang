@@ -169,6 +169,17 @@ def _use_rocm_triton_softmax_topk(
 ) -> bool:
     """Use the lower-latency Triton router for Qwen3.5 and Qwen3-Next
     decode-sized rows."""
+    if (
+        _is_hip
+        and not _use_aiter
+        and gating_output.shape[0] <= 256
+        and gating_output.shape[1] in (128, 256, 512)
+        and topk <= 16
+        and correction_bias is None
+        and num_shared_topk_slots == 0
+        and packed_out is None
+    ):
+        return True
     return (
         _use_aiter
         and _is_gfx95
