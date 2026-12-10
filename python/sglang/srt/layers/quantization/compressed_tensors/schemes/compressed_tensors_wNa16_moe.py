@@ -650,8 +650,12 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
                 StandardCombineInput,
             )
 
-            # s02: grouped-active-expert kernel for 9..MAX_M rows (GS 128/64/32).
-            if _mega_moe_int4_grouped() and 8 < x.shape[0] <= _mega_moe_int4_max_m():
+            # s02: grouped-active-expert kernel for 9..min(64, MAX_M) rows (and M<=64 for GS=64/32).
+            _grouped_cap = min(64, max(8, _mega_moe_int4_max_m()))
+            if (
+                (_mega_moe_int4_grouped() and 8 < x.shape[0] <= _grouped_cap)
+                or (self.group_size != 128 and x.shape[0] <= _grouped_cap)
+            ):
                 out = hip_grouped_moe_int4_forward(
                     x,
                     layer.w13_weight_packed,
@@ -665,7 +669,7 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
                 )
                 return StandardCombineInput(hidden_states=out)
 
-            if x.shape[0] <= max(8, _mega_moe_int4_max_m()):
+            if self.group_size == 128 and x.shape[0] <= max(8, _mega_moe_int4_max_m()):
                 out = hip_mega_moe_int4_forward(
                     x,
                     layer.w13_weight_packed,
@@ -684,6 +688,21 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
                 step = _MEGA_MOE_INT4_NATIVE_M
                 pieces = []
                 for s0 in range(0, x.shape[0], step):
+                    if _mega_moe_int4_grouped() or self.group_size != 128:
+                        pieces.append(
+                            hip_grouped_moe_int4_forward(
+                                x[s0 : s0 + step],
+                                layer.w13_weight_packed,
+                                layer.w13_weight_scale,
+                                layer.w2_weight_packed,
+                                layer.w2_weight_scale,
+                                topk_out.topk_ids[s0 : s0 + step].contiguous(),
+                                topk_out.topk_weights[s0 : s0 + step].contiguous(),
+                                self.group_size,
+                                inplace=False,
+                            )
+                        )
+                        continue
                     pieces.append(
                         hip_mega_moe_int4_forward(
                             x[s0 : s0 + step],
