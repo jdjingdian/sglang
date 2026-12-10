@@ -76,6 +76,11 @@ def _mega_moe_int4_max_m() -> int:
 def _mega_moe_int4_true_g128_prefill() -> bool:
     return os.environ.get("SGLANG_HIP_MEGA_MOE_INT4_TRUE_G128_PREFILL", "0") == "1"
 
+
+def _mega_moe_int4_grouped() -> bool:
+    """s02: route 9 <= M <= MAX_M through the grouped-active-expert kernel."""
+    return os.environ.get("SGLANG_HIP_MEGA_MOE_INT4_GROUPED", "1") == "1"
+
 # compressed-tensors keeps the actorder string as written, so its alias-aware
 # enum equality never runs here; map the aliases to the forms compared below.
 _ACTORDER_ALIASES = {"weight": "static", "dynamic": "group"}
@@ -618,7 +623,7 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
             is_hip()
             and envs.SGLANG_HIP_MEGA_MOE_INT4.get()
             and self.sym
-            and self.group_size == 128
+            and self.group_size in (128, 64, 32)
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and x.dim() == 2
@@ -637,12 +642,28 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
             and cfg.swiglu_limit is None
         ):
             from sglang.kernels.ops.moe.mega_moe_hip import (
+                hip_grouped_moe_int4_forward,
                 hip_mega_moe_int4_forward,
                 hip_unpack_int4_g128_to_i8_scratch,
             )
             from sglang.srt.layers.moe.token_dispatcher.standard import (
                 StandardCombineInput,
             )
+
+            # s02: grouped-active-expert kernel for 9..MAX_M rows (GS 128/64/32).
+            if _mega_moe_int4_grouped() and 8 < x.shape[0] <= _mega_moe_int4_max_m():
+                out = hip_grouped_moe_int4_forward(
+                    x,
+                    layer.w13_weight_packed,
+                    layer.w13_weight_scale,
+                    layer.w2_weight_packed,
+                    layer.w2_weight_scale,
+                    topk_out.topk_ids.contiguous(),
+                    topk_out.topk_weights.contiguous(),
+                    self.group_size,
+                    inplace=cfg.inplace,
+                )
+                return StandardCombineInput(hidden_states=out)
 
             if x.shape[0] <= max(8, _mega_moe_int4_max_m()):
                 out = hip_mega_moe_int4_forward(
@@ -683,6 +704,7 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
             from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 
             # Note: unpack w1 & w2 into separate scratch slices (w1=512MB, w2=256MB -> 768MB total shared across all 40 layers!)
+            assert self.group_size == 128, "INT4->INT8 unpack path is G128-only"
             w1_i8, w1_rs = hip_unpack_int4_g128_to_i8_scratch(
                 layer.w13_weight_packed, layer.w13_weight_scale, "w1_prefill"
             )

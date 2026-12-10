@@ -253,3 +253,134 @@ def hip_unpack_int4_g128_to_i8_scratch(
         w_u8.data_ptr(), w_scale.data_ptr(), w_i8.data_ptr(), row_s.data_ptr(), E, N, K, stream
     )
     return w_i8, row_s
+
+
+"""s02 round2: grouped-active-expert SWAR sdot4 Mega-MoE wrapper (gfx90a).
+
+Appended to `mega_moe_hip.py`. The ungrouped `hip_mega_moe_int4_forward`
+(1 <= M <= 8) is untouched; M >= 9 is routed here by
+`compressed_tensors_wNa16_moe.py` when SGLANG_HIP_MEGA_MOE_INT4_GROUPED=1.
+"""
+import ctypes
+import os
+
+_GROUPED_LIB = None
+_GROUPED_BUF = {}
+
+
+def _get_grouped_lib():
+    global _GROUPED_LIB
+    if _GROUPED_LIB is None:
+        src_dir = os.path.dirname(os.path.abspath(__file__))
+        hip_src = os.path.join(src_dir, "mega_moe_int4_hip.hip")
+        cache_dir = os.path.expanduser("~/.cache/sglang-rocm102")
+        os.makedirs(cache_dir, exist_ok=True)
+        so_path = os.path.join(cache_dir, "libmega_moe_int4_gfx90a.so")
+        # libmega_moe_int4_gfx90a.so is shared with the ungrouped launcher; the
+        # grouped entry points live in the same TU (mega_moe_int4_hip.hip).
+        need = (not os.path.exists(so_path)) or (
+            os.path.exists(hip_src) and os.path.getmtime(hip_src) > os.path.getmtime(so_path)
+        )
+        if need:
+            import subprocess
+
+            tmp = so_path + ".tmp"
+            subprocess.check_call(
+                ["hipcc", "-O3", "--offload-arch=gfx90a",
+                 "-shared", "-fPIC", hip_src, "-o", tmp]
+            )
+            os.replace(tmp, so_path)
+        lib = ctypes.CDLL(so_path)
+        sig = [ctypes.c_void_p] * 17 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+        for k in ("128", "64", "32"):
+            getattr(lib, f"launch_s02_grouped_g{k}").argtypes = sig
+        lib.launch_mega_moe_int4_sdot4.argtypes = (
+            [ctypes.c_void_p] * 13 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+        )
+        lib.launch_unpack_int4_to_i8.argtypes = (
+            [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+        )
+        _GROUPED_LIB = lib
+    return _GROUPED_LIB
+
+
+def _grouped_buffers(M, K, I, TOPK, group_size, dev):
+    """Scratch sized for the MAX_M horizon (64) so nothing is ever allocated while a
+    CUDA Graph is being captured; callers slice the first M rows.
+
+    Allocating inside `torch.cuda.graph(...)` returns stale/illegal pointers, which is
+    exactly the `mega_moe_up_sdot4_grouped_hip` page fault seen during decode capture.
+    """
+    cap = 64
+    key = (cap, K, I, TOPK, group_size, str(dev))
+    buf = _GROUPED_BUF.get(key)
+    if buf is None:
+        buf = {
+            "x_eo": torch.empty((cap, K // 4), dtype=torch.int32, device=dev),
+            "x_sc": torch.empty((cap, K // group_size), dtype=torch.float32, device=dev),
+            "inter": torch.empty((cap, TOPK, I), dtype=torch.bfloat16, device=dev),
+            "inter_eo": torch.empty((cap * TOPK, I // 4), dtype=torch.int32, device=dev),
+            "inter_sc": torch.empty((cap * TOPK, I // group_size), dtype=torch.float32, device=dev),
+            "e_off": torch.empty((257,), dtype=torch.int32, device=dev),
+            "pairs": torch.empty((cap * TOPK,), dtype=torch.int32, device=dev),
+            "active_e": torch.full((256,), -1, dtype=torch.int32, device=dev),
+            "down_tmp": torch.empty((cap * TOPK, K), dtype=torch.bfloat16, device=dev),
+        }
+        _GROUPED_BUF[key] = buf
+    return buf
+
+
+def hip_grouped_moe_int4_forward(
+    x: torch.Tensor,
+    w1_i32: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_i32: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    group_size: int = 128,
+    inplace: bool = False,
+) -> torch.Tensor:
+    """Grouped-active-expert SWAR sdot4 Mega MoE (M = 9..64, GS in {128,64,32}).
+
+    Every active expert's INT4 tile is streamed once and reused for all of its
+    (token, slot) pairs: HBM traffic drops from M*TOPK to #unique-experts copies.
+    """
+    M, K = x.shape
+    # The model hands over the runtime tensors as uint8 views of the int32 words
+    # ([E, 2I, K/2] uint8); normalise to I regardless of the incoming dtype.
+    if w2_i32.dtype == torch.uint8:
+        I = w2_i32.shape[2] * 2
+    else:
+        I = w2_i32.shape[2] * 8
+    TOPK = topk_ids.shape[1]
+    dev = x.device
+    lib = _get_grouped_lib()
+    b = _grouped_buffers(M, K, I, TOPK, group_size, dev)
+    out = x if inplace else torch.empty((M, K), dtype=torch.bfloat16, device=dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    getattr(lib, f"launch_s02_grouped_g{group_size}")(
+        x.data_ptr(),
+        w1_i32.data_ptr(),
+        w1_scale.data_ptr(),
+        w2_i32.data_ptr(),
+        w2_scale.data_ptr(),
+        topk_ids.data_ptr(),
+        topk_weights.data_ptr(),
+        b["x_eo"].data_ptr(),
+        b["x_sc"].data_ptr(),
+        b["inter"].data_ptr(),
+        b["inter_eo"].data_ptr(),
+        b["inter_sc"].data_ptr(),
+        b["e_off"].data_ptr(),
+        b["pairs"].data_ptr(),
+        b["active_e"].data_ptr(),
+        b["down_tmp"].data_ptr(),
+        out.data_ptr(),
+        M,
+        K,
+        I,
+        TOPK,
+        stream,
+    )
+    return out

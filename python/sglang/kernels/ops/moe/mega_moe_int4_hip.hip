@@ -285,3 +285,391 @@ extern "C" void launch_unpack_int4_to_i8(
     hipLaunchKernelGGL(unpack_int4_g128_to_i8_channel_hip, dim3((E * N + 3)/4), dim3(256), 0, stream,
         (const uint32_t*)w_i32, (const uint16_t*)ws, (int8_t*)w_i8, (float*)row_s, E, N, K);
 }
+
+// ===================== s02 round2: grouped active-expert AddOn =====================
+
+#ifndef S02_WF
+#define S02_WF 256
+#endif
+
+// ---------------------------------------------------------------------------
+// 1. Per-group dynamic INT8 activation quantize (template on group width).
+//    Each lane handles 8 contiguous bf16 (one uint4) -> two even/odd int8 words:
+//    [q0,q2,q4,q6] and [q1,q3,q5,q7], exactly the incumbent packing.
+// ---------------------------------------------------------------------------
+template <int GS>
+__global__ __launch_bounds__(256)
+void quant_x_eo_hip(
+    const uint16_t* __restrict__ x,     // [M, K] bf16
+    uint32_t*       __restrict__ x_eo,  // [M, K/4] uint32
+    float*          __restrict__ x_sc,  // [M, K/GS] fp32
+    int M, int K
+) {
+    constexpr int LANES_PER_G = GS / 8;
+    constexpr int GROUPS_PER_BLK = 256 / LANES_PER_G;
+    const int m = blockIdx.x;
+    const int grp = threadIdx.x / LANES_PER_G;
+    const int lane = threadIdx.x & (LANES_PER_G - 1);
+    const int ng = K / GS;
+    const int g_idx = blockIdx.y * GROUPS_PER_BLK + grp;
+    if (g_idx >= ng) return;
+
+    const int k_off = g_idx * GS + lane * 8;
+    const uint4 v = *reinterpret_cast<const uint4*>(x + (int64_t)m * K + k_off);
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(&v);
+    float xf[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        xf[i * 2 + 0] = bf16_to_f32((uint16_t)(p[i] & 0xFFFFu));
+        xf[i * 2 + 1] = bf16_to_f32((uint16_t)(p[i] >> 16));
+        amax = fmaxf(amax, fmaxf(fabsf(xf[i * 2 + 0]), fabsf(xf[i * 2 + 1])));
+    }
+#pragma unroll
+    for (int off = LANES_PER_G >> 1; off > 0; off >>= 1)
+        amax = fmaxf(amax, __shfl_xor(amax, off, LANES_PER_G));
+
+    const float sc = (amax > 1e-8f) ? (amax / 127.0f) : 1.0f;
+    const float inv = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0) x_sc[(int64_t)m * ng + g_idx] = sc;
+
+    int8_t q[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int qi = __float2int_rn(xf[i] * inv);
+        qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+        q[i] = (int8_t)qi;
+    }
+    const uint32_t pe = ((uint32_t)(uint8_t)q[0]) | (((uint32_t)(uint8_t)q[2]) << 8)
+                      | (((uint32_t)(uint8_t)q[4]) << 16) | (((uint32_t)(uint8_t)q[6]) << 24);
+    const uint32_t po = ((uint32_t)(uint8_t)q[1]) | (((uint32_t)(uint8_t)q[3]) << 8)
+                      | (((uint32_t)(uint8_t)q[5]) << 16) | (((uint32_t)(uint8_t)q[7]) << 24);
+    const int64_t out_w = (int64_t)m * (K >> 2) + (int64_t)(g_idx * LANES_PER_G + lane) * 2;
+    x_eo[out_w + 0] = pe;
+    x_eo[out_w + 1] = po;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Counting sort + compact active list.  One block.
+//    pairs[slot] = (m << 4) | k_idx   (TOPK <= 16)
+//    e_off[0..256] histogram offsets; active_e[0..num_active-1] compact expert ids,
+//    the rest -1 (fixed 256 slots => CUDA-Graph safe; tail slots exit immediately).
+// ---------------------------------------------------------------------------
+__global__ __launch_bounds__(256)
+void grouped_count_sort_hip(
+    const int32_t* __restrict__ topk_ids,  // [M, TOPK]
+    int32_t*       __restrict__ e_off,     // [257]
+    uint32_t*      __restrict__ pairs,     // [M * TOPK]
+    int32_t*       __restrict__ active_e,  // [256]
+    int M, int TOPK
+) {
+    __shared__ int32_t cnt[256];
+    __shared__ int32_t excl[256];
+    __shared__ int32_t ebase[256];
+    __shared__ int32_t s_ids[512];
+    const int tid = threadIdx.x;
+    const int npair = M * TOPK;
+    const int wave = tid & 63;            // 64 experts per wave, 4 waves of a 256-block
+    const int lid = tid >> 6;             // wave id 0..3
+    // SGLang zeroes padded rows with topk_ids = -1; clamp anything outside [0,255)
+    // to expert 0 so the histogram / scatter can never index out of range.
+    for (int p = tid; p < npair; p += blockDim.x) {
+        const int v = topk_ids[p];
+        s_ids[p] = (v >= 0 && v < 256) ? v : 0;
+    }
+    for (int e = tid; e < 256; e += blockDim.x) cnt[e] = 0;
+    __syncthreads();
+    for (int p = tid; p < npair; p += blockDim.x) atomicAdd(&cnt[s_ids[p]], 1);
+    __syncthreads();
+    // per-wave (64 expert) inclusive scan in LDS via 6 shuffle steps, then fix up by wave base
+    __shared__ int32_t wave_tot[4];
+    {
+        int v = cnt[tid];
+        for (int off = 1; off < 64; off <<= 1) {
+            const int n = __shfl_up(v, off) * (wave >= off ? 1 : 0);
+            v += n;
+        }
+        excl[tid] = v;                    // inclusive within the 64-wide wave
+        if (wave == 63) wave_tot[lid] = v;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0;
+        for (int w = 0; w < 4; ++w) {
+            const int t = wave_tot[w];
+            wave_tot[w] = acc;
+            acc += t;
+        }
+        e_off[256] = acc;
+    }
+    __syncthreads();
+    if (tid < 256) {
+        const int inc = excl[tid];                      // inclusive count
+        const int base = wave_tot[lid];
+        e_off[tid] = base + inc - cnt[tid];             // exclusive prefix
+        excl[tid] = e_off[tid];
+        ebase[tid] = cnt[tid];                          // per-expert count for the scatter cursor
+    }
+    __syncthreads();
+    for (int p = tid; p < npair; p += blockDim.x) {
+        const int e = s_ids[p];
+        const int slot = excl[e] + atomicAdd(&cnt[e], 1) - ebase[e];
+        pairs[slot] = ((uint32_t)(p / TOPK) << 4) | (uint32_t)(p % TOPK);
+    }
+    __syncthreads();
+    // compact active ids: per-wave scan of "is used", then a tiny fixup
+    {
+        const int used = ebase[tid] > 0 ? 1 : 0;
+        int v = used;
+        for (int off = 1; off < 64; off <<= 1) v += __shfl_up(v, off) * (wave >= off ? 1 : 0);
+        const int pos_in_wave = v - used;               // exclusive within the wave
+        excl[tid] = pos_in_wave;
+        if (wave == 63) wave_tot[lid] = v;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0;
+        for (int w = 0; w < 4; ++w) {
+            const int t = wave_tot[w];
+            wave_tot[w] = acc;
+            acc += t;
+        }
+        for (int i = acc; i < 256; ++i) active_e[i] = -1;   // tail slots exit instantly
+    }
+    __syncthreads();
+    if (ebase[tid] > 0) active_e[wave_tot[lid] + excl[tid]] = tid;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Up + SiLU, grouped by active expert.
+//    CH_PER_WARP channels per warp; the packed INT4 tile stays in VGPRs across
+//    every token of the expert (register reuse).
+// ---------------------------------------------------------------------------
+template <int GS, int CPW>
+__global__ __launch_bounds__(S02_WF)
+void mega_moe_up_sdot4_grouped_hip(
+    const uint32_t* __restrict__ x_eo,    // [M, K/4]
+    const float*    __restrict__ x_sc,    // [M, K/GS]
+    const uint32_t* __restrict__ w1,      // [E, 2I, K/8] int32
+    const uint16_t* __restrict__ w1s,     // [E, 2I, K/GS] bf16
+    const uint32_t* __restrict__ pairs,   // [M*TOPK]
+    const int32_t*  __restrict__ e_off,   // [257]
+    const int32_t*  __restrict__ active_e,// [256]
+    uint16_t*       __restrict__ inter,   // [M, TOPK, I] bf16
+    int M, int TOPK, int K, int I
+) {
+    const int e = active_e[blockIdx.y];
+    if (e < 0 || e > 255) return;
+    const int c0 = e_off[e];
+    const int count = e_off[e + 1] - c0;
+    if (count <= 0) return;
+
+    __shared__ uint32_t s_pairs[512];
+    const int tid = threadIdx.x;
+    for (int p = tid; p < count; p += S02_WF) s_pairs[p] = pairs[c0 + p];
+    __syncthreads();
+
+    constexpr int NWARP = S02_WF / 64;
+    constexpr int LPG = GS / 32;                // lanes per GS group (G128: 4, G64: 2, G32: 1)
+    constexpr int WPL = 4;                      // 64 lanes x 4 words x 4 int4 = K = 2048
+    constexpr int WL_LANES = 64;                // all 64 lanes cover one GS group chain
+    const int warp = tid >> 6;
+    const int lane = tid & 63;
+    if (lane >= WL_LANES) return;
+
+    const int grp = (lane * 32) / GS;           // GS-wide scale group of this lane's 32 elements
+    const int off = lane * 4;                   // 4 int4 words = 32 elements per lane
+    const int64_t wstride = K >> 3;
+    const int64_t ng = K / GS;
+    const int k4 = K >> 2;
+    const int64_t eoff = (int64_t)e * (2 * I) * wstride;
+    const int64_t soff = (int64_t)e * (2 * I) * ng;
+
+    uint4 wg4[CPW], wu4[CPW];
+    float sg[CPW], su[CPW];
+#pragma unroll
+    for (int r = 0; r < CPW; ++r) {
+        const int n = (blockIdx.x * NWARP + warp) * CPW + r;
+        if (n < I) {
+            wg4[r] = *reinterpret_cast<const uint4*>(w1 + eoff + (int64_t)n * wstride + off);
+            wu4[r] = *reinterpret_cast<const uint4*>(w1 + eoff + (int64_t)(n + I) * wstride + off);
+            sg[r] = bf16_to_f32(w1s[soff + (int64_t)n * ng + grp]);
+            su[r] = bf16_to_f32(w1s[soff + (int64_t)(n + I) * ng + grp]);
+        }
+    }
+
+    for (int t = 0; t < count; ++t) {
+        const uint32_t pr = s_pairs[t];
+        const int m = (int)(pr >> 4);
+        const int k_idx = (int)(pr & 15);
+        const int64_t mk = (int64_t)m * TOPK + k_idx;
+        // x words of this lane's 32 elements: word pair (even, odd) per int4 word
+        const uint4* xp4 = reinterpret_cast<const uint4*>(x_eo + (int64_t)m * k4 + (int64_t)lane * 8);
+        const uint4 x4 = xp4[0];
+        const uint4 x5 = xp4[1];
+        const uint32_t xp[8] = {x4.x, x4.y, x4.z, x4.w, x5.x, x5.y, x5.z, x5.w};
+        const float xs = x_sc[(int64_t)m * ng + grp];
+#pragma unroll
+        for (int r = 0; r < CPW; ++r) {
+            const int n = (blockIdx.x * NWARP + warp) * CPW + r;
+            if (n >= I) break;
+            const uint32_t* pg = reinterpret_cast<const uint32_t*>(&wg4[r]);
+            const uint32_t* pu = reinterpret_cast<const uint32_t*>(&wu4[r]);
+            int32_t ig = 0, iu = 0;
+#pragma unroll
+            for (int j = 0; j < WPL; ++j) {
+                ig = __builtin_amdgcn_sdot4(swar_u4_to_i8(pg[j]), xp[2 * j + 0], ig, false);
+                ig = __builtin_amdgcn_sdot4(swar_u4_to_i8(pg[j] >> 4), xp[2 * j + 1], ig, false);
+                iu = __builtin_amdgcn_sdot4(swar_u4_to_i8(pu[j]), xp[2 * j + 0], iu, false);
+                iu = __builtin_amdgcn_sdot4(swar_u4_to_i8(pu[j] >> 4), xp[2 * j + 1], iu, false);
+            }
+            float ag = (float)ig * (xs * sg[r]);
+            float au = (float)iu * (xs * su[r]);
+#pragma unroll
+            for (int h = 32; h > 0; h >>= 1) {
+                ag += __shfl_down(ag, h, 64);
+                au += __shfl_down(au, h, 64);
+            }
+            if (lane == 0) {
+                const float v = ag / (1.0f + expf(-ag)) * au;
+                inter[mk * I + n] = f32_to_bf16(v);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Down + router weight, grouped.  16-lane sub-warps, K cover = 16 * R per block.
+//    One output channel per sub-warp; token loop inside -> plain lane-0 store.
+// ---------------------------------------------------------------------------
+template <int GS, int R>
+__global__ __launch_bounds__(S02_WF)
+void mega_moe_down_sdot4_grouped_hip(
+    const uint32_t* __restrict__ inter_eo,  // [M*TOPK, I/4]
+    const float*    __restrict__ inter_sc,  // [M*TOPK, I/GS]
+    const uint32_t* __restrict__ w2,        // [E, K, I/8] int32
+    const uint16_t* __restrict__ w2s,       // [E, K, I/GS] bf16
+    const uint32_t* __restrict__ pairs,     // [M*TOPK]
+    const int32_t*  __restrict__ e_off,     // [257]
+    const int32_t*  __restrict__ active_e,  // [256]
+    const float*    __restrict__ topk_w,    // [M, TOPK] fp32
+    uint16_t*       __restrict__ down_tmp,  // [M*TOPK, K] bf16
+    int M, int TOPK, int K, int I
+) {
+    const int e = active_e[blockIdx.y];
+    if (e < 0 || e > 255) return;
+    const int c0 = e_off[e];
+    const int count = e_off[e + 1] - c0;
+    if (count <= 0) return;
+
+    __shared__ uint32_t s_pairs[512];
+    const int tid = threadIdx.x;
+    for (int p = tid; p < count; p += S02_WF) s_pairs[p] = pairs[c0 + p];
+    __syncthreads();
+
+    constexpr int NSUB = S02_WF / 16;           // 16 sub-warps per block
+    const int sub = tid >> 4;
+    const int lane = tid & 15;
+    const int kc0 = blockIdx.x * NSUB * R + sub * R;  // R output channels per sub-warp
+    if (kc0 >= K) return;
+    constexpr int WPL_D = 4;                    // 16 lanes * 4 words * 4 int4 = I (G128)
+    constexpr int LPG_D = GS / 32;              // lanes per GS group along I
+    const int64_t wstride = I >> 3;
+    const int64_t ng = I / GS;
+    const int i4 = I >> 2;
+    const int grp = (lane * 32) / GS;
+    const int off = lane * WPL_D;
+    const int64_t eoff = (int64_t)e * K * wstride;
+    const int64_t soff = (int64_t)e * K * ng;
+
+    uint4 w4[R];
+    float w2s_v[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (kc0 + r < K) {
+            w4[r] = *reinterpret_cast<const uint4*>(w2 + eoff + (int64_t)(kc0 + r) * wstride + off);
+            w2s_v[r] = bf16_to_f32(w2s[soff + (int64_t)(kc0 + r) * ng + grp]);
+        }
+    }
+    for (int t = 0; t < count; ++t) {
+        const uint32_t pr = s_pairs[t];
+        const int m = (int)(pr >> 4);
+        const int k_idx = (int)(pr & 15);
+        const int64_t mk = (int64_t)m * TOPK + k_idx;
+        const uint4* ap4 = reinterpret_cast<const uint4*>(inter_eo + mk * i4 + lane * 8);
+        const uint4 a4 = ap4[0];
+        const uint4 a5 = ap4[1];
+        const uint32_t ap[8] = {a4.x, a4.y, a4.z, a4.w, a5.x, a5.y, a5.z, a5.w};
+        const float isc = inter_sc[mk * ng + grp] * topk_w[m * TOPK + k_idx];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (kc0 + r >= K) break;
+            const uint32_t* pw = reinterpret_cast<const uint32_t*>(&w4[r]);
+            int32_t idot = 0;
+#pragma unroll
+            for (int j = 0; j < WPL_D; ++j) {
+                idot = __builtin_amdgcn_sdot4(swar_u4_to_i8(pw[j]), ap[2 * j + 0], idot, false);
+                idot = __builtin_amdgcn_sdot4(swar_u4_to_i8(pw[j] >> 4), ap[2 * j + 1], idot, false);
+            }
+            float acc = (float)idot * (isc * w2s_v[r]);
+#pragma unroll
+            for (int h = 8; h > 0; h >>= 1) acc += __shfl_down(acc, h, 16);
+            if (lane == 0) down_tmp[(int64_t)mk * K + kc0 + r] = f32_to_bf16(acc);
+        }
+    }
+}
+
+// Deterministic TOPK reduction: out[m, k] = sum_{j<TOPK} down_tmp[m*TOPK + j, k].
+// Grid is one thread per output element; the 8 loads are L2-resident (<= 2 MiB).
+__global__ __launch_bounds__(256)
+void reduce_topk_bf16_hip(
+    const uint16_t* __restrict__ down_tmp,  // [M*TOPK, K]
+    uint16_t*       __restrict__ out,       // [M, K]
+    int M, int K, int TOPK
+) {
+    const int64_t o = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= (int64_t)M * K) return;
+    const int m = (int)(o / K);
+    const int k = (int)(o % K);
+    float acc = 0.0f;
+    for (int j = 0; j < TOPK; ++j)
+        acc += bf16_to_f32(down_tmp[(int64_t)(m * TOPK + j) * K + k]);
+    out[o] = f32_to_bf16(acc);
+}
+// ---------------------------------------------------------------------------
+// Host entry points (one per GROUP_SIZE x tuning variant).
+// ---------------------------------------------------------------------------
+#define S02_LAUNCH(SFX, GS, CPW, R)                                                                   \
+    extern "C" void launch_s02_grouped_##SFX(                                                        \
+        const void* x, const void* w1, const void* w1s, const void* w2, const void* w2s,             \
+        const void* topk_ids, const void* topk_w, void* x_eo, void* x_sc, void* inter,                \
+        void* inter_eo, void* inter_sc, void* e_off, void* pairs, void* active_e,                \
+        void* down_tmp, void* out,                                                                  \
+        int M, int K, int I, int TOPK, hipStream_t stream) {                                         \
+        hipLaunchKernelGGL((quant_x_eo_hip<GS>), dim3(M, ((K / GS) + 256 / (GS / 8) - 1) / (256 / (GS / 8))), \
+                           dim3(256), 0, stream, (const uint16_t*)x, (uint32_t*)x_eo, (float*)x_sc, M, K); \
+        hipLaunchKernelGGL(grouped_count_sort_hip, dim3(1), dim3(256), 0, stream,                     \
+                           (const int32_t*)topk_ids, (int32_t*)e_off, (uint32_t*)pairs,               \
+                           (int32_t*)active_e, M, TOPK);                                              \
+        hipLaunchKernelGGL((mega_moe_up_sdot4_grouped_hip<GS, CPW>),                                 \
+                           dim3((I + 4 * CPW - 1) / (4 * CPW), 256), dim3(256), 0, stream,            \
+                           (const uint32_t*)x_eo, (const float*)x_sc, (const uint32_t*)w1,           \
+                           (const uint16_t*)w1s, (const uint32_t*)pairs, (const int32_t*)e_off,      \
+                           (const int32_t*)active_e, (uint16_t*)inter, M, TOPK, K, I);                \
+        hipLaunchKernelGGL((quant_x_eo_hip<GS>),                                                     \
+                           dim3(M * TOPK, (I / GS + 256 / (GS / 8) - 1) / (256 / (GS / 8))),          \
+                           dim3(256), 0, stream, (const uint16_t*)inter, (uint32_t*)inter_eo,         \
+                           (float*)inter_sc, M * TOPK, I);                                            \
+        hipLaunchKernelGGL((mega_moe_down_sdot4_grouped_hip<GS, R>),                              \
+                           dim3((K + 16 * R - 1) / (16 * R), 256), dim3(256), 0, stream,             \
+                           (const uint32_t*)inter_eo, (const float*)inter_sc, (const uint32_t*)w2,   \
+                           (const uint16_t*)w2s, (const uint32_t*)pairs, (const int32_t*)e_off,      \
+                           (const int32_t*)active_e, (const float*)topk_w, (uint16_t*)down_tmp,      \
+                           M, TOPK, K, I);                                                            \
+        hipLaunchKernelGGL(reduce_topk_bf16_hip, dim3((M * K + 255) / 256), dim3(256), 0, stream,      \
+                           (const uint16_t*)down_tmp, (uint16_t*)out, M, K, TOPK);                    \
+    }
+
+S02_LAUNCH(g128, 128, 2, 4)
+S02_LAUNCH(g64, 64, 2, 4)
+S02_LAUNCH(g32, 32, 2, 4)
