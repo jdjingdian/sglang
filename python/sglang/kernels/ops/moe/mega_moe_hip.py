@@ -384,3 +384,181 @@ def hip_grouped_moe_int4_forward(
         stream,
     )
     return out
+# SPDX-License-Identifier: Apache-2.0
+"""s03: host orchestration for the zero-scratch W4A8 prefill MoE (gfx90a).
+
+Appended to ``mega_moe_hip.py``.  The ``M <= 64`` grouped / ungrouped SWAR paths
+(``hip_grouped_moe_int4_forward`` / ``hip_mega_moe_int4_forward``) are untouched;
+the ``M > 64`` prefill path is routed here when
+``SGLANG_HIP_MEGA_MOE_INT4_FUSED_W4A8_PREFILL`` is ``"1"`` (the default).
+
+Every temporary lives in one fixed-size per-``(chunk, K, I, TOPK, GS)`` buffer set
+sized for ``CHUNK_M`` token rows, so nothing is allocated during CUDA Graph
+capture and the peak footprint is ``CHUNK_M * TOPK * (2I + I + K) * 2`` bytes
+(~38 MiB at ``CHUNK_M = 1024``) instead of the legacy 768 MiB unpack scratch.
+"""
+
+import ctypes
+import os
+
+import torch
+import triton
+
+from sglang.kernels.ops.moe.fused_moe_w4a8_triton import fused_moe_w4a8_eo_kernel
+
+_S03_LIB = None
+_S03_BUF = {}
+
+# (BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M, num_warps, num_stages) per GEMM phase.
+# Chosen by sweep_w4a8.py at M=8192 on gfx90a: the align block is fixed at 64 so the
+# sorted-token padding stays 25% instead of 50%, and BN=256/nw=4/ns=1 hits the measured
+# dense INT8 MFMA roofline (~75 TOPS) on the gate/up shape.
+S03_ALIGN_M = 64
+S03_CONFIG_UP = (64, 256, 8, 4, 1)
+S03_CONFIG_DOWN = (64, 256, 8, 4, 1)
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _s03_chunk_m():
+    return max(256, _env_int("SGLANG_HIP_MEGA_MOE_INT4_W4A8_CHUNK_M", 8192))
+
+
+def _get_s03_lib():
+    global _S03_LIB
+    if _S03_LIB is None:
+        src_dir = os.path.dirname(os.path.abspath(__file__))
+        hip_src = os.path.join(src_dir, "mega_moe_int4_hip.hip")
+        cache_dir = os.path.expanduser("~/.cache/sglang-rocm102")
+        os.makedirs(cache_dir, exist_ok=True)
+        so_path = os.path.join(cache_dir, "libmega_moe_int4_gfx90a.so")
+        need = (not os.path.exists(so_path)) or (
+            os.path.exists(hip_src) and os.path.getmtime(hip_src) > os.path.getmtime(so_path)
+        )
+        if need:
+            import subprocess
+
+            tmp = so_path + ".tmp"
+            subprocess.check_call(
+                ["hipcc", "-O3", "--offload-arch=gfx90a", "-shared", "-fPIC", hip_src, "-o", tmp]
+            )
+            os.replace(tmp, so_path)
+        lib = ctypes.CDLL(so_path)
+        sig = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+        lib.launch_s03_quant_x_eo_split.argtypes = sig
+        lib.launch_s03_silu_mul_quant_eo_split.argtypes = sig
+        _S03_LIB = lib
+    return _S03_LIB
+
+
+def _s03_buffers(chunk, K, I, TOPK, group_size, dev):
+    key = (chunk, K, I, TOPK, group_size, str(dev))
+    buf = _S03_BUF.get(key)
+    if buf is None:
+        rows = chunk * TOPK
+        buf = {
+            "a_ev": torch.empty((chunk, K // 2), dtype=torch.int8, device=dev),
+            "a_od": torch.empty((chunk, K // 2), dtype=torch.int8, device=dev),
+            "a_sc": torch.empty((chunk, K // group_size), dtype=torch.float32, device=dev),
+            "c1": torch.empty((rows, 2 * I), dtype=torch.bfloat16, device=dev),
+            "i_ev": torch.empty((rows, I // 2), dtype=torch.int8, device=dev),
+            "i_od": torch.empty((rows, I // 2), dtype=torch.int8, device=dev),
+            "i_sc": torch.empty((rows, I // group_size), dtype=torch.float32, device=dev),
+            "c3": torch.empty((rows, K), dtype=torch.bfloat16, device=dev),
+            "out": torch.empty((chunk, K), dtype=torch.bfloat16, device=dev),
+        }
+        _S03_BUF[key] = buf
+    return buf
+
+
+def _moe_align(topk_ids, E, block_m):
+    from sglang.srt.layers.moe.moe_runner.triton_utils import moe_align_block_size
+
+    return moe_align_block_size(topk_ids, block_m, E)
+
+
+def w4a8_prefill_moe_forward(
+    x: torch.Tensor,
+    w1_u8: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_u8: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    group_size: int = 128,
+    inplace: bool = False,
+) -> torch.Tensor:
+    """Zero-768-MiB-scratch W4A8 grouped MoE for prefill (M > 64)."""
+    M, K = x.shape
+    I = w2_u8.shape[2] * 2
+    E = w1_u8.shape[0]
+    TOPK = topk_ids.shape[1]
+    dev = x.device
+    lib = _get_s03_lib()
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    out = x if inplace else torch.empty((M, K), dtype=torch.bfloat16, device=dev)
+    chunk = max(1, min(_s03_chunk_m(), M))
+    b = _s03_buffers(chunk, K, I, TOPK, group_size, dev)
+
+    bm_up, bn_up, gm_up, nw_up, ns_up = S03_CONFIG_UP
+    bm_dn, bn_dn, gm_dn, nw_dn, ns_dn = S03_CONFIG_DOWN
+
+    rows_buf = b["c1"].shape[0]
+    for s0 in range(0, M, chunk):
+        cm = min(chunk, M - s0)
+        rows = cm * TOPK
+        x_c = x[s0 : s0 + cm]
+        tid_c = topk_ids[s0 : s0 + cm].contiguous()
+        tw_c = topk_weights[s0 : s0 + cm].contiguous()
+
+        lib.launch_s03_quant_x_eo_split(
+            x_c.data_ptr(), b["a_ev"].data_ptr(), b["a_od"].data_ptr(),
+            b["a_sc"].data_ptr(), cm, K, group_size, stream,
+        )
+        srt, eid, ntok = _moe_align(tid_c, E, S03_ALIGN_M)
+        EM = srt.numel()
+        c1 = b["c1"][:rows]
+        # Padding (sentinel) slots are never stored by the GEMM, so clear them first:
+        # keeps the intermediate (and therefore the whole forward) bit-deterministic.
+        c1.zero_()
+        grid = (triton.cdiv(EM, bm_up) * triton.cdiv(2 * I, bn_up),)
+        fused_moe_w4a8_eo_kernel[grid](
+            b["a_ev"], b["a_od"], b["a_sc"], w1_u8, w1_scale, c1, tw_c,
+            srt, eid, ntok, rows, EM,
+            NUM_EXPERTS=E, N=2 * I, K=K, GS=group_size, TOPK=TOPK,
+            stride_am=K // 2, stride_asm=K // group_size,
+            stride_be=w1_u8.stride(0), stride_bn=w1_u8.stride(1),
+            stride_bse=w1_scale.stride(0), stride_bsn=w1_scale.stride(1),
+            stride_cm=2 * I, stride_cn=1,
+            BLOCK_SIZE_M=bm_up, BLOCK_SIZE_N=bn_up, GROUP_SIZE_M=gm_up,
+            DIVIDE_TOPK=True, MUL_ROUTED_WEIGHT=False,
+            num_warps=nw_up, num_stages=ns_up,
+        )
+        lib.launch_s03_silu_mul_quant_eo_split(
+            c1.data_ptr(), b["i_ev"].data_ptr(), b["i_od"].data_ptr(),
+            b["i_sc"].data_ptr(), rows, I, group_size, stream,
+        )
+        srt, eid, ntok = _moe_align(tid_c, E, S03_ALIGN_M)
+        EM = srt.numel()
+        c3 = b["c3"][:rows]
+        c3.zero_()
+        grid = (triton.cdiv(EM, bm_dn) * triton.cdiv(K, bn_dn),)
+        fused_moe_w4a8_eo_kernel[grid](
+            b["i_ev"], b["i_od"], b["i_sc"], w2_u8, w2_scale, c3, tw_c,
+            srt, eid, ntok, rows, EM,
+            NUM_EXPERTS=E, N=K, K=I, GS=group_size, TOPK=TOPK,
+            stride_am=I // 2, stride_asm=I // group_size,
+            stride_be=w2_u8.stride(0), stride_bn=w2_u8.stride(1),
+            stride_bse=w2_scale.stride(0), stride_bsn=w2_scale.stride(1),
+            stride_cm=K, stride_cn=1,
+            BLOCK_SIZE_M=bm_dn, BLOCK_SIZE_N=bn_dn, GROUP_SIZE_M=gm_dn,
+            DIVIDE_TOPK=False, MUL_ROUTED_WEIGHT=True,
+            num_warps=nw_dn, num_stages=ns_dn,
+        )
+        out[s0 : s0 + cm] = c3.view(cm, TOPK, K).sum(dim=1)
+    return out

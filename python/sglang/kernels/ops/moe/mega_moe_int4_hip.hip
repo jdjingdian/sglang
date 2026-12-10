@@ -673,3 +673,167 @@ void reduce_topk_bf16_hip(
 S02_LAUNCH(g128, 128, 2, 4)
 S02_LAUNCH(g64, 64, 2, 4)
 S02_LAUNCH(g32, 32, 2, 4)
+// ===================== s03: prefill even/odd split activation quant =====================
+//
+// Two minimal HIP kernels appended to `mega_moe_int4_hip.hip`.  They replace the
+// per-token INT8 collapse of the legacy `unpack` prefill path with true per-group
+// (``GS in {128, 64, 32}``) dynamic activation quantisation, written as an
+// even/odd K-split pair so the Triton grouped GEMM can stream every packed INT4
+// weight byte exactly once (even nibble == even K, odd nibble == odd K).
+
+// 1. quantise x [M, K] bf16 -> a_even/a_odd [M, K/2] int8 + a_scale [M, K/GS] fp32
+template <int GS>
+__global__ __launch_bounds__(256)
+void quant_x_eo_split_hip(
+    const uint16_t* __restrict__ x,      // [M, K] bf16
+    int8_t*         __restrict__ a_even, // [M, K/2] int8  (k = 0,2,4,...)
+    int8_t*         __restrict__ a_odd,  // [M, K/2] int8  (k = 1,3,5,...)
+    float*          __restrict__ a_sc,   // [M, K/GS] fp32
+    int M, int K
+) {
+    constexpr int LANES_PER_G = GS / 8;
+    constexpr int GROUPS_PER_BLK = 256 / LANES_PER_G;
+    const int m = blockIdx.x;
+    const int grp = threadIdx.x / LANES_PER_G;
+    const int lane = threadIdx.x & (LANES_PER_G - 1);
+    const int ng = K / GS;
+    const int g_idx = blockIdx.y * GROUPS_PER_BLK + grp;
+    if (g_idx >= ng) return;
+
+    const int k_off = g_idx * GS + lane * 8;
+    const uint4 v = *reinterpret_cast<const uint4*>(x + (int64_t)m * K + k_off);
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(&v);
+    float xf[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        xf[i * 2 + 0] = bf16_to_f32((uint16_t)(p[i] & 0xFFFFu));
+        xf[i * 2 + 1] = bf16_to_f32((uint16_t)(p[i] >> 16));
+        amax = fmaxf(amax, fmaxf(fabsf(xf[i * 2 + 0]), fabsf(xf[i * 2 + 1])));
+    }
+#pragma unroll
+    for (int off = LANES_PER_G >> 1; off > 0; off >>= 1)
+        amax = fmaxf(amax, __shfl_xor(amax, off, LANES_PER_G));
+
+    const float sc = (amax > 1e-8f) ? (amax / 127.0f) : 1.0f;
+    const float inv = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0) a_sc[(int64_t)m * ng + g_idx] = sc;
+
+    int8_t q[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int qi = __float2int_rn(xf[i] * inv);
+        qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+        q[i] = (int8_t)qi;
+    }
+    const uint32_t pe = ((uint32_t)(uint8_t)q[0]) | (((uint32_t)(uint8_t)q[2]) << 8)
+                      | (((uint32_t)(uint8_t)q[4]) << 16) | (((uint32_t)(uint8_t)q[6]) << 24);
+    const uint32_t po = ((uint32_t)(uint8_t)q[1]) | (((uint32_t)(uint8_t)q[3]) << 8)
+                      | (((uint32_t)(uint8_t)q[5]) << 16) | (((uint32_t)(uint8_t)q[7]) << 24);
+    const int64_t base = ((int64_t)m * (K >> 1) + (int64_t)g_idx * LANES_PER_G * 4) >> 2;
+    reinterpret_cast<uint32_t*>(a_even)[base + lane] = pe;
+    reinterpret_cast<uint32_t*>(a_odd)[base + lane] = po;
+}
+
+// 2. fused silu(gate) * up + per-group even/odd INT8 quant of the intermediate
+template <int GS>
+__global__ __launch_bounds__(256)
+void silu_mul_quant_eo_split_hip(
+    const uint16_t* __restrict__ gate_up, // [R, 2I] bf16 (gate cols 0..I-1, up cols I..2I-1)
+    int8_t*         __restrict__ i_even,  // [R, I/2] int8
+    int8_t*         __restrict__ i_odd,   // [R, I/2] int8
+    float*          __restrict__ i_sc,    // [R, I/GS] fp32
+    int R, int I
+) {
+    constexpr int LANES_PER_G = GS / 8;
+    constexpr int GROUPS_PER_BLK = 256 / LANES_PER_G;
+    const int r = blockIdx.x;
+    const int grp = threadIdx.x / LANES_PER_G;
+    const int lane = threadIdx.x & (LANES_PER_G - 1);
+    const int ng = I / GS;
+    const int g_idx = blockIdx.y * GROUPS_PER_BLK + grp;
+    if (g_idx >= ng) return;
+
+    const int i_off = g_idx * GS + lane * 8;
+    const uint4 vg = *reinterpret_cast<const uint4*>(gate_up + (int64_t)r * (2 * I) + i_off);
+    const uint4 vu = *reinterpret_cast<const uint4*>(gate_up + (int64_t)r * (2 * I) + I + i_off);
+    const uint32_t* pg = reinterpret_cast<const uint32_t*>(&vg);
+    const uint32_t* pu = reinterpret_cast<const uint32_t*>(&vu);
+    float vf[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float g0 = bf16_to_f32((uint16_t)(pg[i] & 0xFFFFu));
+        const float g1 = bf16_to_f32((uint16_t)(pg[i] >> 16));
+        const float u0 = bf16_to_f32((uint16_t)(pu[i] & 0xFFFFu));
+        const float u1 = bf16_to_f32((uint16_t)(pu[i] >> 16));
+        vf[i * 2 + 0] = (g0 / (1.0f + __expf(-g0))) * u0;
+        vf[i * 2 + 1] = (g1 / (1.0f + __expf(-g1))) * u1;
+        amax = fmaxf(amax, fmaxf(fabsf(vf[i * 2 + 0]), fabsf(vf[i * 2 + 1])));
+    }
+#pragma unroll
+    for (int off = LANES_PER_G >> 1; off > 0; off >>= 1)
+        amax = fmaxf(amax, __shfl_xor(amax, off, LANES_PER_G));
+
+    const float sc = (amax > 1e-8f) ? (amax / 127.0f) : 1.0f;
+    const float inv = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0) i_sc[(int64_t)r * ng + g_idx] = sc;
+
+    int8_t q[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int qi = __float2int_rn(vf[i] * inv);
+        qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+        q[i] = (int8_t)qi;
+    }
+    const uint32_t pe = ((uint32_t)(uint8_t)q[0]) | (((uint32_t)(uint8_t)q[2]) << 8)
+                      | (((uint32_t)(uint8_t)q[4]) << 16) | (((uint32_t)(uint8_t)q[6]) << 24);
+    const uint32_t po = ((uint32_t)(uint8_t)q[1]) | (((uint32_t)(uint8_t)q[3]) << 8)
+                      | (((uint32_t)(uint8_t)q[5]) << 16) | (((uint32_t)(uint8_t)q[7]) << 24);
+    const int64_t base = ((int64_t)r * (I >> 1) + (int64_t)g_idx * LANES_PER_G * 4) >> 2;
+    reinterpret_cast<uint32_t*>(i_even)[base + lane] = pe;
+    reinterpret_cast<uint32_t*>(i_odd)[base + lane] = po;
+}
+
+inline int s03_pick_gs(int width, int group_size) {
+    if (group_size >= 128 && width % 128 == 0) return 128;
+    if (group_size >= 64 && width % 64 == 0) return 64;
+    return 32;
+}
+
+extern "C" void launch_s03_quant_x_eo_split(
+    const void* x, void* a_even, void* a_odd, void* a_sc,
+    int M, int K, int group_size, hipStream_t stream
+) {
+    const int gs = s03_pick_gs(K, group_size);
+    const dim3 grid(M, (K / gs + (256 / (gs / 8)) - 1) / (256 / (gs / 8)));
+    if (gs == 128) {
+        hipLaunchKernelGGL(quant_x_eo_split_hip<128>, grid, dim3(256), 0, stream,
+            (const uint16_t*)x, (int8_t*)a_even, (int8_t*)a_odd, (float*)a_sc, M, K);
+    } else if (gs == 64) {
+        hipLaunchKernelGGL(quant_x_eo_split_hip<64>, grid, dim3(256), 0, stream,
+            (const uint16_t*)x, (int8_t*)a_even, (int8_t*)a_odd, (float*)a_sc, M, K);
+    } else {
+        hipLaunchKernelGGL(quant_x_eo_split_hip<32>, grid, dim3(256), 0, stream,
+            (const uint16_t*)x, (int8_t*)a_even, (int8_t*)a_odd, (float*)a_sc, M, K);
+    }
+}
+
+// `I` is the intermediate width (gate_up width / 2)
+extern "C" void launch_s03_silu_mul_quant_eo_split(
+    const void* gate_up, void* i_even, void* i_odd, void* i_sc,
+    int R, int I, int group_size, hipStream_t stream
+) {
+    const int gs = s03_pick_gs(I, group_size);
+    const dim3 grid(R, (I / gs + (256 / (gs / 8)) - 1) / (256 / (gs / 8)));
+    if (gs == 128) {
+        hipLaunchKernelGGL(silu_mul_quant_eo_split_hip<128>, grid, dim3(256), 0, stream,
+            (const uint16_t*)gate_up, (int8_t*)i_even, (int8_t*)i_odd, (float*)i_sc, R, I);
+    } else if (gs == 64) {
+        hipLaunchKernelGGL(silu_mul_quant_eo_split_hip<64>, grid, dim3(256), 0, stream,
+            (const uint16_t*)gate_up, (int8_t*)i_even, (int8_t*)i_odd, (float*)i_sc, R, I);
+    } else {
+        hipLaunchKernelGGL(silu_mul_quant_eo_split_hip<32>, grid, dim3(256), 0, stream,
+            (const uint16_t*)gate_up, (int8_t*)i_even, (int8_t*)i_odd, (float*)i_sc, R, I);
+    }
+}

@@ -81,6 +81,17 @@ def _mega_moe_int4_grouped() -> bool:
     """s02: route 9 <= M <= MAX_M through the grouped-active-expert kernel."""
     return os.environ.get("SGLANG_HIP_MEGA_MOE_INT4_GROUPED", "1") == "1"
 
+
+def _mega_moe_int4_fused_w4a8() -> bool:
+    """s03: route M > 64 prefill through the zero-scratch W4A8 MFMA kernel.
+
+    ``"1"`` (default) uses the on-chip INT4->INT8 unpack MFMA path with true
+    per-group activation+weight scales; ``"0"`` falls back to the legacy
+    unpack-to-768-MiB-scratch + per-token Triton W8A8 path for A/B.
+    """
+    return os.environ.get("SGLANG_HIP_MEGA_MOE_INT4_FUSED_W4A8_PREFILL", "1") == "1"
+
+
 # compressed-tensors keeps the actorder string as written, so its alias-aware
 # enum equality never runs here; map the aliases to the forms compared below.
 _ACTORDER_ALIASES = {"weight": "static", "dynamic": "group"}
@@ -645,6 +656,7 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
                 hip_grouped_moe_int4_forward,
                 hip_mega_moe_int4_forward,
                 hip_unpack_int4_g128_to_i8_scratch,
+                w4a8_prefill_moe_forward,
             )
             from sglang.srt.layers.moe.token_dispatcher.standard import (
                 StandardCombineInput,
@@ -716,6 +728,23 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
                         )
                     )
                 out = pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
+                return StandardCombineInput(hidden_states=out)
+
+            # s03: zero-scratch W4A8 on-chip unpack + INT8 MFMA for M > 64 prefill,
+            # keeping true per-group activation AND weight scales (the `-41%` PPL win
+            # from s01) while never materialising the 768 MiB unpack scratch.
+            if _mega_moe_int4_fused_w4a8():
+                out = w4a8_prefill_moe_forward(
+                    x,
+                    layer.w13_weight_packed,
+                    layer.w13_weight_scale,
+                    layer.w2_weight_packed,
+                    layer.w2_weight_scale,
+                    topk_out.topk_ids.contiguous(),
+                    topk_out.topk_weights.contiguous(),
+                    self.group_size,
+                    inplace=cfg.inplace,
+                )
                 return StandardCombineInput(hidden_states=out)
 
             # Prefill (M > 8): unpack G128 INT4 -> per-channel INT8 into shared 512MB scratch
