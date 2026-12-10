@@ -407,7 +407,10 @@ import triton
 from sglang.kernels.ops.moe.fused_moe_w4a8_triton import fused_moe_w4a8_eo_kernel
 
 _S03_LIB = None
-_S03_BUF = {}
+_S03_BUF = {}  # intentionally empty: 0 MiB persistent scratch (transient per call)
+# Note: M > 64 prefill never runs inside CUDA Graph capture. Allocate transient
+# workspace per call via PyTorch caching allocator so persistent scratch is 0 MiB
+# (no per-M VRAM leak across variable prompt lengths), and free c1 before allocating c3.
 
 # (BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M, num_warps, num_stages) per GEMM phase.
 # Chosen by sweep_w4a8.py at M=8192 on gfx90a: the align block is fixed at 64 so the
@@ -456,26 +459,6 @@ def _get_s03_lib():
     return _S03_LIB
 
 
-def _s03_buffers(chunk, K, I, TOPK, group_size, dev):
-    key = (chunk, K, I, TOPK, group_size, str(dev))
-    buf = _S03_BUF.get(key)
-    if buf is None:
-        rows = chunk * TOPK
-        buf = {
-            "a_ev": torch.empty((chunk, K // 2), dtype=torch.int8, device=dev),
-            "a_od": torch.empty((chunk, K // 2), dtype=torch.int8, device=dev),
-            "a_sc": torch.empty((chunk, K // group_size), dtype=torch.float32, device=dev),
-            "c1": torch.empty((rows, 2 * I), dtype=torch.bfloat16, device=dev),
-            "i_ev": torch.empty((rows, I // 2), dtype=torch.int8, device=dev),
-            "i_od": torch.empty((rows, I // 2), dtype=torch.int8, device=dev),
-            "i_sc": torch.empty((rows, I // group_size), dtype=torch.float32, device=dev),
-            "c3": torch.empty((rows, K), dtype=torch.bfloat16, device=dev),
-            "out": torch.empty((chunk, K), dtype=torch.bfloat16, device=dev),
-        }
-        _S03_BUF[key] = buf
-    return buf
-
-
 def _moe_align(topk_ids, E, block_m):
     from sglang.srt.layers.moe.moe_runner.triton_utils import moe_align_block_size
 
@@ -493,7 +476,7 @@ def w4a8_prefill_moe_forward(
     group_size: int = 128,
     inplace: bool = False,
 ) -> torch.Tensor:
-    """Zero-768-MiB-scratch W4A8 grouped MoE for prefill (M > 64)."""
+    """Zero-persistent-scratch W4A8 grouped MoE for prefill (M > 64)."""
     M, K = x.shape
     I = w2_u8.shape[2] * 2
     E = w1_u8.shape[0]
@@ -503,32 +486,33 @@ def w4a8_prefill_moe_forward(
     stream = torch.cuda.current_stream(dev).cuda_stream
     out = x if inplace else torch.empty((M, K), dtype=torch.bfloat16, device=dev)
     chunk = max(1, min(_s03_chunk_m(), M))
-    b = _s03_buffers(chunk, K, I, TOPK, group_size, dev)
 
     bm_up, bn_up, gm_up, nw_up, ns_up = S03_CONFIG_UP
     bm_dn, bn_dn, gm_dn, nw_dn, ns_dn = S03_CONFIG_DOWN
 
-    rows_buf = b["c1"].shape[0]
     for s0 in range(0, M, chunk):
         cm = min(chunk, M - s0)
         rows = cm * TOPK
-        x_c = x[s0 : s0 + cm]
+        x_c = x[s0 : s0 + cm].contiguous()
         tid_c = topk_ids[s0 : s0 + cm].contiguous()
         tw_c = topk_weights[s0 : s0 + cm].contiguous()
 
+        a_ev = torch.empty((cm, K // 2), dtype=torch.int8, device=dev)
+        a_od = torch.empty((cm, K // 2), dtype=torch.int8, device=dev)
+        a_sc = torch.empty((cm, K // group_size), dtype=torch.float32, device=dev)
         lib.launch_s03_quant_x_eo_split(
-            x_c.data_ptr(), b["a_ev"].data_ptr(), b["a_od"].data_ptr(),
-            b["a_sc"].data_ptr(), cm, K, group_size, stream,
+            x_c.data_ptr(), a_ev.data_ptr(), a_od.data_ptr(),
+            a_sc.data_ptr(), cm, K, group_size, stream,
         )
+
+        # Single moe_align shared by up and down (identical S03_ALIGN_M=64)
         srt, eid, ntok = _moe_align(tid_c, E, S03_ALIGN_M)
         EM = srt.numel()
-        c1 = b["c1"][:rows]
-        # Padding (sentinel) slots are never stored by the GEMM, so clear them first:
-        # keeps the intermediate (and therefore the whole forward) bit-deterministic.
-        c1.zero_()
-        grid = (triton.cdiv(EM, bm_up) * triton.cdiv(2 * I, bn_up),)
-        fused_moe_w4a8_eo_kernel[grid](
-            b["a_ev"], b["a_od"], b["a_sc"], w1_u8, w1_scale, c1, tw_c,
+
+        c1 = torch.zeros((rows, 2 * I), dtype=torch.bfloat16, device=dev)
+        grid_up = (triton.cdiv(EM, bm_up) * triton.cdiv(2 * I, bn_up),)
+        fused_moe_w4a8_eo_kernel[grid_up](
+            a_ev, a_od, a_sc, w1_u8, w1_scale, c1, tw_c,
             srt, eid, ntok, rows, EM,
             NUM_EXPERTS=E, N=2 * I, K=K, GS=group_size, TOPK=TOPK,
             stride_am=K // 2, stride_asm=K // group_size,
@@ -539,17 +523,22 @@ def w4a8_prefill_moe_forward(
             DIVIDE_TOPK=True, MUL_ROUTED_WEIGHT=False,
             num_warps=nw_up, num_stages=ns_up,
         )
+        del a_ev, a_od, a_sc
+
+        i_ev = torch.empty((rows, I // 2), dtype=torch.int8, device=dev)
+        i_od = torch.empty((rows, I // 2), dtype=torch.int8, device=dev)
+        i_sc = torch.empty((rows, I // group_size), dtype=torch.float32, device=dev)
         lib.launch_s03_silu_mul_quant_eo_split(
-            c1.data_ptr(), b["i_ev"].data_ptr(), b["i_od"].data_ptr(),
-            b["i_sc"].data_ptr(), rows, I, group_size, stream,
+            c1.data_ptr(), i_ev.data_ptr(), i_od.data_ptr(),
+            i_sc.data_ptr(), rows, I, group_size, stream,
         )
-        srt, eid, ntok = _moe_align(tid_c, E, S03_ALIGN_M)
-        EM = srt.numel()
-        c3 = b["c3"][:rows]
-        c3.zero_()
-        grid = (triton.cdiv(EM, bm_dn) * triton.cdiv(K, bn_dn),)
-        fused_moe_w4a8_eo_kernel[grid](
-            b["i_ev"], b["i_od"], b["i_sc"], w2_u8, w2_scale, c3, tw_c,
+        # Free c1 (128 MiB at M=8192) before allocating c3 (256 MiB)
+        del c1
+
+        c3 = torch.zeros((rows, K), dtype=torch.bfloat16, device=dev)
+        grid_dn = (triton.cdiv(EM, bm_dn) * triton.cdiv(K, bn_dn),)
+        fused_moe_w4a8_eo_kernel[grid_dn](
+            i_ev, i_od, i_sc, w2_u8, w2_scale, c3, tw_c,
             srt, eid, ntok, rows, EM,
             NUM_EXPERTS=E, N=K, K=I, GS=group_size, TOPK=TOPK,
             stride_am=I // 2, stride_asm=I // group_size,
@@ -560,5 +549,7 @@ def w4a8_prefill_moe_forward(
             DIVIDE_TOPK=False, MUL_ROUTED_WEIGHT=True,
             num_warps=nw_dn, num_stages=ns_dn,
         )
+        del i_ev, i_od, i_sc, srt, eid, ntok
         out[s0 : s0 + cm] = c3.view(cm, TOPK, K).sum(dim=1)
+        del c3
     return out
