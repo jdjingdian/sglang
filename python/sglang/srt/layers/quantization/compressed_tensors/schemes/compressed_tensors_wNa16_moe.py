@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import os
 from enum import Enum
 from typing import TYPE_CHECKING, Optional
 
@@ -55,6 +56,25 @@ if _use_aiter:
 
 
 logger = logging.getLogger(__name__)
+
+# --- s01 experiment knobs (exp/moe4-v1.2-kernels) -----------------------------
+# SGLANG_HIP_MEGA_MOE_INT4_MAX_M: largest M for which the W4A16 OpenCode verify
+# shapes are sent to the true-G128 SWAR sdot4 kernel instead of the 256-expert
+# INT4->INT8 unpack + per-row INT8 Triton path. Default 8 keeps production.
+# SGLANG_HIP_MEGA_MOE_INT4_TRUE_G128_PREFILL=1 additionally sends every larger M
+# (prefill) through the same kernel in <=64-row tiles, bypassing the unpack path.
+_MEGA_MOE_INT4_NATIVE_M = 64
+
+
+def _mega_moe_int4_max_m() -> int:
+    try:
+        return int(os.environ.get("SGLANG_HIP_MEGA_MOE_INT4_MAX_M", "8"))
+    except ValueError:
+        return 8
+
+
+def _mega_moe_int4_true_g128_prefill() -> bool:
+    return os.environ.get("SGLANG_HIP_MEGA_MOE_INT4_TRUE_G128_PREFILL", "0") == "1"
 
 # compressed-tensors keeps the actorder string as written, so its alias-aware
 # enum equality never runs here; map the aliases to the forms compared below.
@@ -624,7 +644,7 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
                 StandardCombineInput,
             )
 
-            if x.shape[0] <= 8:
+            if x.shape[0] <= max(8, _mega_moe_int4_max_m()):
                 out = hip_mega_moe_int4_forward(
                     x,
                     layer.w13_weight_packed,
@@ -635,6 +655,27 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
                     topk_out.topk_weights.contiguous(),
                     inplace=cfg.inplace,
                 )
+                return StandardCombineInput(hidden_states=out)
+
+            # s01: true-G128 prefill (rows are independent, so >=64-row tiles are
+            # bit-identical to one call) instead of the per-row INT8 collapse.
+            if _mega_moe_int4_true_g128_prefill():
+                step = _MEGA_MOE_INT4_NATIVE_M
+                pieces = []
+                for s0 in range(0, x.shape[0], step):
+                    pieces.append(
+                        hip_mega_moe_int4_forward(
+                            x[s0 : s0 + step],
+                            layer.w13_weight_packed,
+                            layer.w13_weight_scale,
+                            layer.w2_weight_packed,
+                            layer.w2_weight_scale,
+                            topk_out.topk_ids[s0 : s0 + step].contiguous(),
+                            topk_out.topk_weights[s0 : s0 + step].contiguous(),
+                            inplace=False,
+                        )
+                    )
+                out = pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
                 return StandardCombineInput(hidden_states=out)
 
             # Prefill (M > 8): unpack G128 INT4 -> per-channel INT8 into shared 512MB scratch
