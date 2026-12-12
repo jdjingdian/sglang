@@ -24,8 +24,9 @@ _is_hip = is_hip()
 _FUSED_MIX_MAX_ROWS = 16
 
 # Row counts the v2 Split-K pair handles. rows == 1 stays on the m1 pair and rows
-# above this stay on the torch.compile chain.
-_V2_MAX_ROWS = 32
+# above this stay on the torch.compile chain. 64 covers a 4-request speculative
+# verify (4 x (1 + 8) = 36 rows), which is what bs4 runs in the server.
+_V2_MAX_ROWS = 64
 # s11b's fastest 200 W configuration, measured on the MI210 at 64 KiB LDS.
 # The down kernel reads the weights in their stored [LOWRANK, K] layout
 # (w_k_major = 0): the pre-transposed K-major variant was slower in every sweep.
@@ -38,6 +39,20 @@ _V2_DOWN_W_K_MAJOR = 0
 _V2_UP_BLOCK_J = 32
 _V2_UP_NUM_WARPS = 4
 _V2_UP_NUM_STAGES = 1
+# rows 33-64 run a BLOCK_M=64 tile (s13). That doubles the [BLOCK_M, BLOCK_K] LDS
+# tile to 2 * 64 * BLOCK_K bytes, so BLOCK_K=1024 no longer fits (131072 B >
+# 65536 B) and this tile uses the K=512 / split_k=4 variant instead. 8 warps for
+# the up kernel is worth 1.4-1.9 us at 36 and 64 rows (s13 offline sweep).
+_V2_WIDE_MAX_ROWS = 64
+_V2_WIDE_BLOCK_N = 16
+_V2_WIDE_BLOCK_K = 512
+_V2_WIDE_SPLIT_K = 4
+_V2_WIDE_NUM_WARPS = 4
+_V2_WIDE_NUM_STAGES = 1
+_V2_WIDE_W_K_MAJOR = 0
+_V2_WIDE_UP_BLOCK_J = 32
+_V2_WIDE_UP_NUM_WARPS = 8
+_V2_WIDE_UP_NUM_STAGES = 1
 
 
 @triton.jit
@@ -468,12 +483,42 @@ def _fused_hc_mix_hip(
 
 def hc_mix_v2_block_m(rows: int) -> int:
     """``BLOCK_M`` the v2 kernels use for ``rows`` (also the caller's tile height)."""
-    return 16 if rows <= 16 else 32
+    if rows <= 16:
+        return 16
+    return 32 if rows <= 32 else 64
 
 
-def hc_mix_v2_default_parts() -> tuple[int, int]:
-    """``(split_k, num_n_blocks)`` the v2 down kernel launches with."""
-    return _V2_DOWN_SPLIT_K, 256 // _V2_DOWN_BLOCK_N
+def _v2_launch_config(rows: int) -> dict:
+    """Down/up launch constants for ``rows``: the 16/32-row tile or the 33-64 wide tile."""
+    if rows <= 32:
+        return {
+            "block_n": _V2_DOWN_BLOCK_N,
+            "block_k": _V2_DOWN_BLOCK_K,
+            "split_k": _V2_DOWN_SPLIT_K,
+            "num_warps": _V2_DOWN_NUM_WARPS,
+            "num_stages": _V2_DOWN_NUM_STAGES,
+            "w_k_major": _V2_DOWN_W_K_MAJOR,
+            "block_j": _V2_UP_BLOCK_J,
+            "up_num_warps": _V2_UP_NUM_WARPS,
+            "up_num_stages": _V2_UP_NUM_STAGES,
+        }
+    return {
+        "block_n": _V2_WIDE_BLOCK_N,
+        "block_k": _V2_WIDE_BLOCK_K,
+        "split_k": _V2_WIDE_SPLIT_K,
+        "num_warps": _V2_WIDE_NUM_WARPS,
+        "num_stages": _V2_WIDE_NUM_STAGES,
+        "w_k_major": _V2_WIDE_W_K_MAJOR,
+        "block_j": _V2_WIDE_UP_BLOCK_J,
+        "up_num_warps": _V2_WIDE_UP_NUM_WARPS,
+        "up_num_stages": _V2_WIDE_UP_NUM_STAGES,
+    }
+
+
+def hc_mix_v2_default_parts(rows: int = 16) -> tuple[int, int]:
+    """``(split_k, num_n_blocks)`` the v2 down kernel launches with at ``rows``."""
+    cfg = _v2_launch_config(rows)
+    return cfg["split_k"], 256 // cfg["block_n"]
 
 
 def v2_supported(
@@ -506,12 +551,14 @@ def v2_supported(
     if not w_down.is_contiguous() or not w_up.is_contiguous():
         return False
     lowrank = w_down.shape[0]
+    cfg = _v2_launch_config(rows)
     return (
         lowrank > 0
         and w_down.shape[1] == k
-        and lowrank % _V2_DOWN_BLOCK_N == 0
-        and k % (_V2_DOWN_SPLIT_K * _V2_DOWN_BLOCK_K) == 0
-        and hs % _V2_UP_BLOCK_J == 0
+        and lowrank % cfg["block_n"] == 0
+        and k % (cfg["split_k"] * cfg["block_k"]) == 0
+        and (k // cfg["split_k"]) % cfg["block_k"] == 0
+        and hs % cfg["block_j"] == 0
         and w_up_t is not None
         and w_up_t.is_contiguous()
         and w_up_t.dtype == hyper_input_normed.dtype
@@ -560,12 +607,13 @@ def fused_hc_mix_v2(
     device = hyper_input_normed.device
     dtype = hyper_input_normed.dtype
     block_m = hc_mix_v2_block_m(rows)
-    split_k = _V2_DOWN_SPLIT_K
+    cfg = _v2_launch_config(rows)
+    split_k = cfg["split_k"]
     t = torch.empty((block_m, lowrank), dtype=dtype, device=device)
     partial = torch.empty((split_k, block_m, lowrank), dtype=torch.float32, device=device)
-    counters = torch.zeros((lowrank // _V2_DOWN_BLOCK_N,), dtype=torch.int32, device=device)
+    counters = torch.zeros((lowrank // cfg["block_n"],), dtype=torch.int32, device=device)
     out = torch.empty((rows, hs), dtype=dtype, device=device)
-    _hc_mix_v2_down_kernel[(lowrank // _V2_DOWN_BLOCK_N, split_k)](
+    _hc_mix_v2_down_kernel[(lowrank // cfg["block_n"], split_k)](
         hyper_input_normed,
         w_down,
         partial,
@@ -578,13 +626,13 @@ def fused_hc_mix_v2(
         K_PER_SPLIT=k // split_k,
         SPLIT_K=split_k,
         BLOCK_M=block_m,
-        BLOCK_N=_V2_DOWN_BLOCK_N,
-        BLOCK_K=_V2_DOWN_BLOCK_K,
-        W_KMAJOR=_V2_DOWN_W_K_MAJOR,
-        num_warps=_V2_DOWN_NUM_WARPS,
-        num_stages=_V2_DOWN_NUM_STAGES,
+        BLOCK_N=cfg["block_n"],
+        BLOCK_K=cfg["block_k"],
+        W_KMAJOR=cfg["w_k_major"],
+        num_warps=cfg["num_warps"],
+        num_stages=cfg["num_stages"],
     )
-    _hc_mix_v2_up_kernel[(hs // _V2_UP_BLOCK_J,)](
+    _hc_mix_v2_up_kernel[(hs // cfg["block_j"],)](
         t,
         w_up_t,
         hyper_input_normed,
@@ -595,9 +643,9 @@ def fused_hc_mix_v2(
         HS=hs,
         LOWRANK=lowrank,
         BLOCK_M=block_m,
-        BLOCK_J=_V2_UP_BLOCK_J,
-        num_warps=_V2_UP_NUM_WARPS,
-        num_stages=_V2_UP_NUM_STAGES,
+        BLOCK_J=cfg["block_j"],
+        num_warps=cfg["up_num_warps"],
+        num_stages=cfg["up_num_stages"],
     )
     return out
 
