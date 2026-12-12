@@ -38,6 +38,28 @@ _HIP_PREFILL_MIX_MIN_ROWS = 1024
 def _hc_gate_stream(device: int) -> torch.cuda.Stream:
     return torch.cuda.Stream(device=device)
 
+@torch._dynamo.disable
+def hc_mix_v2_op(
+    hyper_input_normed: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    w_up_t: torch.Tensor,
+    hc: int,
+    hs: int,
+) -> torch.Tensor:
+    """The HC mix v2 Split-K pair, called from outside Dynamo's graph (s14).
+
+    ``torch._dynamo.disable`` makes Dynamo break the graph at this call instead of
+    trying to trace the Triton launches, so the arm is legal inside the compiled
+    ``_mix_compute`` region as well as in eager. Returns a plain tensor, so the
+    surrounding compiled region is unaffected; replaying the decode CUDA graph
+    plays the recorded launches exactly as if they had been traced.
+    """
+    from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix_v2
+
+    return fused_hc_mix_v2(hyper_input_normed, w_down, w_up, w_up_t, hc, hs)
+
+
 
 class HyperConnectionConfig(msgspec.Struct, frozen=True):
     hc_count: int = 4
@@ -434,31 +456,46 @@ class GatedResidual(nn.Module):
             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
                 self.params_dtype
             )
-        elif fused_hc_mix_supported(
+        elif (
+            # SGLANG_HC_MIX_V2 (default off): the Split-K pair is the ONE arm
+            # that serves 17..64 rows, i.e. the speculative-verify forward
+            # (bs4 = 4 x (1 + 8) = 36 rows) that used to fall through to the
+            # torch.compile chain. `fused_hc_mix_supported` stays a hard
+            # <= _FUSED_MIX_MAX_ROWS gate (the legacy pair cannot take more).
+            self._mix_v2_up_t is not None
+            and hc_mix_v2_supported(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self._mix_v2_up_t,
+                self.hc_count,
+                self.hidden_size,
+            )
+        ) or fused_hc_mix_supported(
             hyper_input_normed,
             self.input_mix_weight_down.weight,
             self.input_mix_weight_up.weight,
         ):
             mix_w_down = self.input_mix_weight_down.weight
             mix_w_up = self.input_mix_weight_up.weight
-            mix_v2_up_t = (
-                None if torch.compiler.is_compiling() else self._mix_v2_up_weight()
-            )
-            if mix_v2_up_t is not None and hc_mix_v2_supported(
+            # No is_compiling() gate: the v2 call is graph-broken (see
+            # hc_mix_v2_op), so it is legal inside _mix_compute's compiled region.
+            # With the switch off _mix_v2_up_t is None and this is the old path.
+            if self._mix_v2_up_t is not None and hc_mix_v2_supported(
                 hyper_input_normed,
                 mix_w_down,
                 mix_w_up,
-                mix_v2_up_t,
+                self._mix_v2_up_t,
                 self.hc_count,
                 self.hidden_size,
             ):
-                mixed_input = fused_hc_mix(
+                mixed_input = hc_mix_v2_op(
                     hyper_input_normed,
                     mix_w_down,
                     mix_w_up,
+                    self._mix_v2_up_t,
                     self.hc_count,
                     self.hidden_size,
-                    w_up_t=mix_v2_up_t,
                 ).to(self.params_dtype)
             else:
                 mixed_input = fused_hc_mix(
