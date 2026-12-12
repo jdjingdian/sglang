@@ -14,12 +14,30 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.gemm.hc_mix_v2_down import _hc_mix_v2_down_kernel
+from sglang.kernels.ops.gemm.hc_mix_v2_up import _hc_mix_v2_up_kernel
 from sglang.srt.utils import is_hip, is_npu
 
 _is_npu = is_npu()
 _is_hip = is_hip()
 
 _FUSED_MIX_MAX_ROWS = 16
+
+# Row counts the v2 Split-K pair handles. rows == 1 stays on the m1 pair and rows
+# above this stay on the torch.compile chain.
+_V2_MAX_ROWS = 32
+# s11b's fastest 200 W configuration, measured on the MI210 at 64 KiB LDS.
+# The down kernel reads the weights in their stored [LOWRANK, K] layout
+# (w_k_major = 0): the pre-transposed K-major variant was slower in every sweep.
+_V2_DOWN_BLOCK_N = 16
+_V2_DOWN_BLOCK_K = 1024
+_V2_DOWN_SPLIT_K = 8
+_V2_DOWN_NUM_WARPS = 4
+_V2_DOWN_NUM_STAGES = 1
+_V2_DOWN_W_K_MAJOR = 0
+_V2_UP_BLOCK_J = 32
+_V2_UP_NUM_WARPS = 4
+_V2_UP_NUM_STAGES = 1
 
 
 @triton.jit
@@ -448,6 +466,59 @@ def _fused_hc_mix_hip(
     return out
 
 
+def hc_mix_v2_block_m(rows: int) -> int:
+    """``BLOCK_M`` the v2 kernels use for ``rows`` (also the caller's tile height)."""
+    return 16 if rows <= 16 else 32
+
+
+def hc_mix_v2_default_parts() -> tuple[int, int]:
+    """``(split_k, num_n_blocks)`` the v2 down kernel launches with."""
+    return _V2_DOWN_SPLIT_K, 256 // _V2_DOWN_BLOCK_N
+
+
+def v2_supported(
+    hyper_input_normed: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    w_up_t: torch.Tensor | None = None,
+    hc: int = 4,
+    hs: int = 2048,
+) -> bool:
+    """Shapes and dtypes the v2 Split-K pair handles (1 < rows <= ``_V2_MAX_ROWS``).
+
+    ``w_up_t`` is the [HC, LOWRANK, HS] up-weight copy the up kernel reads; it must
+    be prepared before graph capture, so a None here means "not prepared yet".
+    """
+    if (
+        _is_npu
+        or not _is_hip
+        or not hyper_input_normed.is_cuda
+        or hyper_input_normed.dim() != 2
+        or hyper_input_normed.dtype not in (torch.bfloat16, torch.float16)
+        or not hyper_input_normed.is_contiguous()
+    ):
+        return False
+    rows, k = hyper_input_normed.shape
+    if rows <= 1 or rows > _V2_MAX_ROWS or k != hc * hs or k % 2048 != 0:
+        return False
+    if w_down.dtype != hyper_input_normed.dtype or w_up.dtype != hyper_input_normed.dtype:
+        return False
+    if not w_down.is_contiguous() or not w_up.is_contiguous():
+        return False
+    lowrank = w_down.shape[0]
+    return (
+        lowrank > 0
+        and w_down.shape[1] == k
+        and lowrank % _V2_DOWN_BLOCK_N == 0
+        and k % (_V2_DOWN_SPLIT_K * _V2_DOWN_BLOCK_K) == 0
+        and hs % _V2_UP_BLOCK_J == 0
+        and w_up_t is not None
+        and w_up_t.is_contiguous()
+        and w_up_t.dtype == hyper_input_normed.dtype
+        and w_up_t.numel() == hc * lowrank * hs
+    )
+
+
 def fused_hc_mix_supported(
     hyper_input_normed: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor
 ) -> bool:
@@ -470,13 +541,77 @@ def fused_hc_mix_supported(
     )
 
 
+def fused_hc_mix_v2(
+    hyper_input_normed: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    w_up_t: torch.Tensor,
+    hc: int,
+    hs: int,
+) -> torch.Tensor:
+    """Split-K down with an in-kernel merge, then an up pass that reads only ``t``.
+
+    Buffers are allocated per call, so they land in the CUDA graph pool on capture
+    and are reused on replay. The down kernel's arrival counters are zeroed here and
+    reset in-kernel, so replaying the graph starts from the initial state.
+    """
+    rows, k = hyper_input_normed.shape
+    lowrank = w_down.shape[0]
+    device = hyper_input_normed.device
+    dtype = hyper_input_normed.dtype
+    block_m = hc_mix_v2_block_m(rows)
+    split_k = _V2_DOWN_SPLIT_K
+    t = torch.empty((block_m, lowrank), dtype=dtype, device=device)
+    partial = torch.empty((split_k, block_m, lowrank), dtype=torch.float32, device=device)
+    counters = torch.zeros((lowrank // _V2_DOWN_BLOCK_N,), dtype=torch.int32, device=device)
+    out = torch.empty((rows, hs), dtype=dtype, device=device)
+    _hc_mix_v2_down_kernel[(lowrank // _V2_DOWN_BLOCK_N, split_k)](
+        hyper_input_normed,
+        w_down,
+        partial,
+        t,
+        counters,
+        rows,
+        1.0 / hc,
+        K=k,
+        LOWRANK=lowrank,
+        K_PER_SPLIT=k // split_k,
+        SPLIT_K=split_k,
+        BLOCK_M=block_m,
+        BLOCK_N=_V2_DOWN_BLOCK_N,
+        BLOCK_K=_V2_DOWN_BLOCK_K,
+        W_KMAJOR=_V2_DOWN_W_K_MAJOR,
+        num_warps=_V2_DOWN_NUM_WARPS,
+        num_stages=_V2_DOWN_NUM_STAGES,
+    )
+    _hc_mix_v2_up_kernel[(hs // _V2_UP_BLOCK_J,)](
+        t,
+        w_up_t,
+        hyper_input_normed,
+        out,
+        rows,
+        1.0 / hc,
+        HC=hc,
+        HS=hs,
+        LOWRANK=lowrank,
+        BLOCK_M=block_m,
+        BLOCK_J=_V2_UP_BLOCK_J,
+        num_warps=_V2_UP_NUM_WARPS,
+        num_stages=_V2_UP_NUM_STAGES,
+    )
+    return out
+
+
 def fused_hc_mix(
     hyper_input_normed: torch.Tensor,
     w_down: torch.Tensor,
     w_up: torch.Tensor,
     hc: int,
     hs: int,
+    w_up_t: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if w_up_t is not None and v2_supported(hyper_input_normed, w_down, w_up, w_up_t, hc, hs):
+        return fused_hc_mix_v2(hyper_input_normed, w_down, w_up, w_up_t, hc, hs)
     if _is_hip:
         return _fused_hc_mix_hip(hyper_input_normed, w_down, w_up, hc, hs)
     rows, k = hyper_input_normed.shape

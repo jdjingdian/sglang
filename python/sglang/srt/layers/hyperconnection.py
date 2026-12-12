@@ -12,7 +12,11 @@ from sglang.kernels.ops.elementwise.hc_triton import (
     hc_mix_prefill,
     hc_mix_prefill_supported,
 )
-from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.kernels.ops.gemm.hc_mix import (
+    fused_hc_mix,
+    fused_hc_mix_supported,
+    v2_supported as hc_mix_v2_supported,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_fused_available,
@@ -164,6 +168,11 @@ class GatedResidual(nn.Module):
             self._mix_flydsl_ok = None
             self._mix_flydsl_weights = None
             self._mix_flydsl_weight_key = None
+            # HC mix v2 (envs.SGLANG_HC_MIX_V2): the up weights permuted to
+            # [HC, LOWRANK, HS], keyed by the weight it was made from. Built by
+            # prepare_hc_mix_v2() before graph capture, never inside mix().
+            self._mix_v2_weight_key = None
+            self._mix_v2_up_t = None
         # Decode-sized gfx950 sites: the norm and the inject GEMV fold into the mix,
         # which hands its combine the inject logits as gate partials.
         self._fused_hc_ok = (
@@ -297,6 +306,7 @@ class GatedResidual(nn.Module):
 
     def prewarm_fused_hc(self) -> None:
         """Compile the fused HC kernels for every row count bucket before serving."""
+        self.prepare_hc_mix_v2()
         if not self._fused_hc_ok:
             return
         from sglang.kernels.ops.gemm.hc_fused_flydsl import prewarm_hc_fused
@@ -307,6 +317,36 @@ class GatedResidual(nn.Module):
                 k=self.hc_count * self.hidden_size,
                 device=self.input_mix_weight_down.weight.device,
             )
+
+    def _mix_v2_up_weight(self) -> Optional[torch.Tensor]:
+        """The [HC, LOWRANK, HS] up-weight copy, or None when v2 is off.
+
+        Built on the first call and rebuilt only if the weight tensor is replaced.
+        ``prewarm_fused_hc`` calls it before the CUDA graphs are captured, so its
+        4 MiB per HC site never lands in a graph-capture allocation.
+        """
+        if not envs.SGLANG_HC_MIX_V2.get():
+            return None
+        weight = self.input_mix_weight_up.weight
+        key = weight_cache_key(weight, weight)
+        if self._mix_v2_up_t is None or self._mix_v2_weight_key != key:
+            lowrank = self.config.hc_lowrank
+            if weight.shape[0] % lowrank != 0:
+                return None
+            with torch.no_grad():
+                self._mix_v2_up_t = (
+                    weight.detach()
+                    .reshape(self.hc_count, self.hidden_size, lowrank)
+                    .permute(0, 2, 1)
+                    .contiguous()
+                )
+            self._mix_v2_weight_key = key
+        return self._mix_v2_up_t
+
+    def prepare_hc_mix_v2(self) -> None:
+        """Build the HC mix v2 weight copies. Call before CUDA graph capture."""
+        if envs.SGLANG_HC_MIX_V2.get():
+            self._mix_v2_up_weight()
 
     def _fused_mix(self, hyper_input: torch.Tensor, sumsq: Optional[torch.Tensor]):
         from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_fused_mix
@@ -399,13 +439,35 @@ class GatedResidual(nn.Module):
             self.input_mix_weight_down.weight,
             self.input_mix_weight_up.weight,
         ):
-            mixed_input = fused_hc_mix(
+            mix_w_down = self.input_mix_weight_down.weight
+            mix_w_up = self.input_mix_weight_up.weight
+            mix_v2_up_t = (
+                None if torch.compiler.is_compiling() else self._mix_v2_up_weight()
+            )
+            if mix_v2_up_t is not None and hc_mix_v2_supported(
                 hyper_input_normed,
-                self.input_mix_weight_down.weight,
-                self.input_mix_weight_up.weight,
+                mix_w_down,
+                mix_w_up,
+                mix_v2_up_t,
                 self.hc_count,
                 self.hidden_size,
-            ).to(self.params_dtype)
+            ):
+                mixed_input = fused_hc_mix(
+                    hyper_input_normed,
+                    mix_w_down,
+                    mix_w_up,
+                    self.hc_count,
+                    self.hidden_size,
+                    w_up_t=mix_v2_up_t,
+                ).to(self.params_dtype)
+            else:
+                mixed_input = fused_hc_mix(
+                    hyper_input_normed,
+                    mix_w_down,
+                    mix_w_up,
+                    self.hc_count,
+                    self.hidden_size,
+                ).to(self.params_dtype)
         elif (
             _is_hip
             and hyper_input_normed.shape[0] >= _HIP_PREFILL_MIX_MIN_ROWS

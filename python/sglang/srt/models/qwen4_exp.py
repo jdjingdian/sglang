@@ -2427,6 +2427,18 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         self.layers[self.start_layer].attn_hyper_connection.prewarm_fused_hc()
         if self.pp_group.is_last_rank:
             self.hyper_connection_mixer.prewarm_fused_hc()
+        # Per-site HC mix v2 weight copies, before CUDA graph capture.
+        self.prepare_hc_mix_v2()
+
+    def prepare_hc_mix_v2(self) -> None:
+        # Every HC site owns its own up-weight copy, so no layer is skipped.
+        if not envs.SGLANG_HC_MIX_V2.get():
+            return
+        for layer in self.layers:
+            if hasattr(layer, "attn_hyper_connection"):
+                layer.attn_hyper_connection.prepare_hc_mix_v2()
+        if self.pp_group.is_last_rank:
+            self.hyper_connection_mixer.prepare_hc_mix_v2()
 
     def forward(
         self,

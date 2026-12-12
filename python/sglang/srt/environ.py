@@ -1183,6 +1183,10 @@ class Envs:
     # Qwen4-Exp HC sites with <= 128 rows on gfx950: fold the per-branch norm and the
     # inject GEMV into a FlyDSL mix. Off by default: not bit-exact (~1 bf16 ulp).
     SGLANG_ROCM_OPT_QWEN4_FUSED_HC = EnvBool(False)
+    # Qwen4-Exp HC mix on ROCm, 2 <= rows <= 32: Split-K down with an in-kernel merge
+    # plus an up pass that reads only the final t. Off by default; ~4 MiB of extra
+    # up-weight copy per HC site is built before CUDA graph capture.
+    SGLANG_HC_MIX_V2 = EnvBool(False)
     # Fuse MiniMax-M3 main/index QK norm + RoPE with main KV and index-K cache
     # insertion. Requires an AITER build with the fp8_e4m3_unit cache contract.
     # Enabled by default for supported configurations; set to 0 to disable.
