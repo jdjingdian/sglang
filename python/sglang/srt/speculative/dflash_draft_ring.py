@@ -100,6 +100,22 @@ def draft_kv_ring_unsupported_reason(
             draft_window_size=draft_window_size,
             is_cuda=is_cuda,
         )
+    if draft_backend == "triton" and not dflash_draft_reads_rows_by_position(
+        draft_backend, dcp_size
+    ):
+        # The triton backend's MHA paged ring reads its window through the same
+        # ring indices as the CUDA MHA backends, on CUDA and ROCm alike. An
+        # MLA draft under DCP still reads rows by position (handled below).
+        return _mha_ring_unsupported_reason(
+            load_draft_hf_config,
+            draft_backend=draft_backend,
+            dcp_size=dcp_size,
+            attn_cp_size=attn_cp_size,
+            enable_dp_attention=enable_dp_attention,
+            draft_window_size=draft_window_size,
+            is_cuda=is_cuda,
+            allow_non_cuda=True,
+        )
     if not dflash_draft_reads_rows_by_position(draft_backend, dcp_size):
         return f"draft backend {draft_backend!r} has no window index path"
     if draft_window_size is not None:
@@ -134,8 +150,9 @@ def _mha_ring_unsupported_reason(
     enable_dp_attention: bool,
     draft_window_size: Optional[int],
     is_cuda: bool,
+    allow_non_cuda: bool = False,
 ) -> Optional[str]:
-    if not is_cuda:
+    if not is_cuda and not allow_non_cuda:
         return f"draft backend {draft_backend!r} reads a paged ring only on CUDA"
     if dcp_size > 1 or attn_cp_size > 1:
         return "an MHA draft's ring has no context-parallel layout"

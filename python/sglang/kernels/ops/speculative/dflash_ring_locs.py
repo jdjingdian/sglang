@@ -78,3 +78,71 @@ def dflash_ring_block_locs(
         num_warps=1 if block <= 128 else 4,
     )
     return out
+
+
+@triton.jit
+def _dflash_ring_window_indices_kernel(
+    req_pool_indices_ptr,
+    rel_starts_ptr,
+    kv_indptr_ptr,
+    out_ptr,
+    sink_rows,
+    rows_per_req,
+    max_window,
+    BLOCK: tl.constexpr,
+):
+    # One program per (request, block of window offsets): static grid, so the
+    # kernel is CUDA-graph capturable without any host-side sync.
+    b = tl.program_id(0)
+    start = tl.load(kv_indptr_ptr + b).to(tl.int64)
+    end = tl.load(kv_indptr_ptr + b + 1).to(tl.int64)
+    length = end - start
+    offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    valid = (offs < length) & (offs < max_window)
+    req = tl.load(req_pool_indices_ptr + b).to(tl.int64)
+    rel_start = tl.load(rel_starts_ptr + b).to(tl.int64)
+    pos = rel_start + offs
+    # pos is non-negative (rel_lens >= 0); torch.remainder of a non-negative
+    # int64 by a positive divisor equals the Euclidean remainder.
+    row = pos % rows_per_req
+    loc = sink_rows + req * rows_per_req + row
+    tl.store(out_ptr + start + offs, loc, mask=valid)
+
+
+def dflash_ring_window_indices(
+    req_pool_indices: torch.Tensor,
+    rel_starts: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    sink_rows: int,
+    rows_per_req: int,
+    max_window: int,
+) -> None:
+    """Fill ``out`` with the paged draft KV-ring row of every key a request's
+    window reads: for request ``b`` and window offset ``offs`` in
+    ``[0, kv_indptr[b + 1] - kv_indptr[b])``,
+
+        pos = rel_starts[b] + offs
+        out[kv_indptr[b] + offs] = sink_rows + req * rows_per_req + pos % rows_per_req
+
+    Static grid ``(bs, cdiv(max_window, BLOCK))``: no host sync, CUDA-graph
+    capturable. ``kv_indptr`` is int32/int64 on device; ``req_pool_indices``
+    and ``rel_starts`` are 1-D per request.
+    """
+    bs = int(req_pool_indices.numel())
+    if bs == 0 or int(max_window) <= 0:
+        return
+    block = 256
+    grid = (bs, triton.cdiv(int(max_window), block))
+    _dflash_ring_window_indices_kernel[grid](
+        req_pool_indices,
+        rel_starts,
+        kv_indptr,
+        out,
+        int(sink_rows),
+        int(rows_per_req),
+        int(max_window),
+        BLOCK=block,
+        num_warps=4,
+    )

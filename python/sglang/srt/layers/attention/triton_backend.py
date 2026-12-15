@@ -273,6 +273,7 @@ class TritonAttnBackend(AttentionBackend):
         max_bs = model_runner.req_to_token_pool.size
         self.sliding_window_size = model_runner.sliding_window_size
         self.is_gfx950_m31_draft = self.verify_reads_window_kv_only = False
+        self._draft_kv_ring: Optional[DFlashDraftKVRing] = None
         if _is_hip:
             _hip.init_m31_draft(self, model_runner.model_config.hf_config)
         self.req_to_token_pool = model_runner.req_to_token_pool
@@ -714,7 +715,21 @@ class TritonAttnBackend(AttentionBackend):
         """Every window rail over the last ``lens`` tokens of each request, in the
         CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail."""
         rails = {}
+        ring = self._draft_kv_ring
         for name, window in self.window_lengths.items():
+            if ring is not None:
+                rails[name] = self._ring_window_rail(
+                    ring,
+                    name,
+                    window,
+                    bs,
+                    lens,
+                    req_pool_indices,
+                    with_offsets=with_offsets,
+                    graph=graph,
+                    aligned=aligned,
+                )
+                continue
             kv_indptr, kv_indices, kv_lens, kv_offsets = update_sliding_window_buffer(
                 self.window_kv_indptr[name],
                 self.runner_ids,
@@ -746,6 +761,67 @@ class TritonAttnBackend(AttentionBackend):
                 )
             rails[name] = rail
         return rails
+
+    def _ring_window_rail(
+        self,
+        ring: DFlashDraftKVRing,
+        name: str,
+        window: int,
+        bs: int,
+        lens: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        *,
+        with_offsets: bool,
+        graph: bool,
+        aligned: bool,
+    ) -> WindowRail:
+        """Window rail over the draft KV ring: the last ``min(rel_len, window)``
+        keys of each request, at their ring rows (static-grid Triton kernel)."""
+        from sglang.kernels.ops.speculative.dflash_ring_locs import (
+            dflash_ring_window_indices,
+        )
+
+        req_ids = req_pool_indices[:bs]
+        cur_lens = lens[:bs]
+        rel_lens = ring.relative_seq_lens(req_ids, cur_lens)
+        window_kv_lens = torch.clamp_max(rel_lens, int(window))
+        kv_indptr = self.window_kv_indptr[name]
+        # window_kv_indptr[0] is initialised to 0 and never written past
+        # index 0, so cumsum into [1 : bs + 1] keeps it at 0.
+        kv_indptr[1 : bs + 1] = torch.cumsum(window_kv_lens, dim=0)
+        kv_indptr = kv_indptr[: bs + 1]
+        if graph:
+            kv_indices = self.cuda_graph_window_kv_indices[name]
+        else:
+            total_kv = int(kv_indptr[-1].item())
+            kv_indices = torch.empty(
+                total_kv, dtype=torch.int64, device=self.device
+            )
+        rel_starts = rel_lens - window_kv_lens
+        dflash_ring_window_indices(
+            req_ids,
+            rel_starts,
+            kv_indptr,
+            kv_indices,
+            sink_rows=ring.sink_rows,
+            rows_per_req=ring.rows_per_req,
+            max_window=int(window),
+        )
+        if with_offsets:
+            kv_offsets = (cur_lens - window_kv_lens).to(torch.int32)
+            if graph:
+                self.cuda_graph_window_kv_offsets[name][:bs] = kv_offsets
+                kv_offsets = self.cuda_graph_window_kv_offsets[name]
+        else:
+            kv_offsets = None
+        # window_kv_lens is in the int64 domain; pack_read_stream/update use int32.
+        kv_lens = window_kv_lens
+        rail = WindowRail(kv_indptr=kv_indptr, kv_indices=kv_indices, kv_offsets=kv_offsets)
+        if aligned:
+            rail.aligned_kv_indptr, rail.aligned_kv_indices = (
+                self.align_window_kv_to_tiles(kv_indptr, kv_indices, cur_lens - kv_lens, bs)
+            )
+        return rail
 
     def _set_window_write_ids(
         self, forward_batch: ForwardBatch, rails: Dict[str, WindowRail]
@@ -816,7 +892,11 @@ class TritonAttnBackend(AttentionBackend):
             num_kv_splits_lens = dcp_seq_lens.clamp_min(1)
         else:
             kv_indptr = self._fill_kv_indptr_and_indices(
-                plan, bs, seq_lens, req_pool_indices, self.cuda_graph_kv_indices
+                plan,
+                bs,
+                seq_lens,
+                req_pool_indices,
+                None if self.verify_reads_window_kv_only else self.cuda_graph_kv_indices,
             )
             num_kv_splits_lens = seq_lens
         self._window_rails(
@@ -1091,10 +1171,29 @@ class TritonAttnBackend(AttentionBackend):
         return rails
 
     def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
-        """Read a DFLASH MLA draft's window keys from its per-request KV ring; only
-        ROCm's DCP window verify admits the ring on this backend."""
-        assert self.mla_dcp_window_verify is not None, "no reader for the draft KV ring"
-        self.mla_dcp_window_verify.draft_kv_ring = ring
+        """Read a DFLASH draft's window keys from its per-request KV ring.
+
+        ROCm's DCP window verify admits an MLA draft's ring; an MHA draft
+        reads its window through a paged ring built per forward in
+        ``_window_rails`` (static-grid Triton kernel, CUDA-graph capturable).
+        """
+        if self.mla_dcp_window_verify is not None:
+            self.mla_dcp_window_verify.draft_kv_ring = ring
+            return
+        if (
+            not ring.paged
+            or self.use_mla
+            or self.use_sliding_window_kv_pool
+            or self.runner_ids.is_translating
+            or not self.window_lengths
+        ):
+            raise ValueError(
+                "TritonAttnBackend reads only a paged MHA draft ring on a plain "
+                "windowed pool (no MLA, no sliding-window sub-pool, no translating "
+                "ids)."
+            )
+        self._draft_kv_ring = ring
+        self.verify_reads_window_kv_only = True
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init auxiliary variables for triton attention backend."""
@@ -1128,8 +1227,12 @@ class TritonAttnBackend(AttentionBackend):
                     seq_lens_sum = forward_batch.seq_lens_sum
                     if seq_lens_sum is None:
                         seq_lens_sum = bs * self.max_kv_len
-                    kv_indices = torch.empty(
-                        seq_lens_sum, dtype=torch.int64, device=self.device
+                    kv_indices = (
+                        None
+                        if self.verify_reads_window_kv_only
+                        else torch.empty(
+                            seq_lens_sum, dtype=torch.int64, device=self.device
+                        )
                     )
                     kv_indptr = self._fill_kv_indptr_and_indices(
                         forward_batch.iteration_ids,
@@ -1398,8 +1501,15 @@ class TritonAttnBackend(AttentionBackend):
 
         if kv_indices_buf is None:
             # The DCP window verify packs no rail (2.25 GiB a rank for K3.1's draft).
+            # A window-KV-only verify (DSpark M3.1 draft, MHA draft ring) reads
+            # only its window rails, so the full-context rail stays empty too.
             rail_tokens = (
-                0 if self.mla_dcp_window_verify is not None else max_num_tokens
+                0
+                if (
+                    self.mla_dcp_window_verify is not None
+                    or self.verify_reads_window_kv_only
+                )
+                else max_num_tokens
             )
             self.cuda_graph_kv_indices = torch.zeros(
                 (rail_tokens * self.max_kv_len),
