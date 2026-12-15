@@ -2434,11 +2434,21 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         # Every HC site owns its own up-weight copy, so no layer is skipped.
         if not envs.SGLANG_HC_MIX_V2.get():
             return
+        sites = []
         for layer in self.layers:
             if hasattr(layer, "attn_hyper_connection"):
                 layer.attn_hyper_connection.prepare_hc_mix_v2()
+                sites.append(layer.attn_hyper_connection)
+            if hasattr(layer, "mlp_hyper_connection"):
+                layer.mlp_hyper_connection.prepare_hc_mix_v2()
+                sites.append(layer.mlp_hyper_connection)
         if self.pp_group.is_last_rank:
             self.hyper_connection_mixer.prepare_hc_mix_v2()
+            sites.append(self.hyper_connection_mixer)
+        ready = sum(1 for s in sites if s._mix_v2_up_t is not None)
+        logger.warning(
+            "HC mix v2 prepared: %d/%d GatedResidual sites", ready, len(sites)
+        )
 
     def forward(
         self,
