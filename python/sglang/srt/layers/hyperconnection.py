@@ -46,6 +46,7 @@ def hc_mix_v2_op(
     w_up_t: torch.Tensor,
     hc: int,
     hs: int,
+    counters: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """The HC mix v2 Split-K pair, called from outside Dynamo's graph (s14).
 
@@ -54,10 +55,16 @@ def hc_mix_v2_op(
     ``_mix_compute`` region as well as in eager. Returns a plain tensor, so the
     surrounding compiled region is unaffected; replaying the decode CUDA graph
     plays the recorded launches exactly as if they had been traced.
+
+    ``counters`` is the site's pre-zeroed arrival-counter buffer
+    (GatedResidual._mix_v2_counters); the down kernel resets it in-kernel, so the
+    same buffer is reused on every call and replay without a ``torch.zeros`` fill.
     """
     from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix_v2
 
-    return fused_hc_mix_v2(hyper_input_normed, w_down, w_up, w_up_t, hc, hs)
+    return fused_hc_mix_v2(
+        hyper_input_normed, w_down, w_up, w_up_t, hc, hs, counters=counters
+    )
 
 
 
@@ -195,6 +202,11 @@ class GatedResidual(nn.Module):
             # prepare_hc_mix_v2() before graph capture, never inside mix().
             self._mix_v2_weight_key = None
             self._mix_v2_up_t = None
+            # Pre-zeroed int32 arrival counters for the v2 down kernel, one
+            # 64-byte buffer per HC site (81 sites ~= 5 KiB total), allocated
+            # before graph capture so decode does not launch a torch.zeros fill
+            # per site. The down kernel resets them in-kernel.
+            self._mix_v2_counters: Optional[torch.Tensor] = None
         # Decode-sized gfx950 sites: the norm and the inject GEMV fold into the mix,
         # which hands its combine the inject logits as gate partials.
         self._fused_hc_ok = (
@@ -362,6 +374,13 @@ class GatedResidual(nn.Module):
                     .permute(0, 2, 1)
                     .contiguous()
                 )
+            # Arrival counters for the Split-K down kernel. Both v2 launch
+            # configs (rows<=32 and rows 33..64) use BLOCK_N=16, so
+            # lowrank // 16 entries cover every bucket; fused_hc_mix_v2 falls
+            # back to a fresh zero buffer if a config ever needs more.
+            self._mix_v2_counters = torch.zeros(
+                (lowrank // 16,), dtype=torch.int32, device=weight.device
+            )
             self._mix_v2_weight_key = key
         return self._mix_v2_up_t
 
@@ -496,6 +515,7 @@ class GatedResidual(nn.Module):
                     self._mix_v2_up_t,
                     self.hc_count,
                     self.hidden_size,
+                    counters=self._mix_v2_counters,
                 ).to(self.params_dtype)
             else:
                 mixed_input = fused_hc_mix(

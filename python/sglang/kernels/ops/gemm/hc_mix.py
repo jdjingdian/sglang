@@ -595,12 +595,21 @@ def fused_hc_mix_v2(
     w_up_t: torch.Tensor,
     hc: int,
     hs: int,
+    counters: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Split-K down with an in-kernel merge, then an up pass that reads only ``t``.
 
     Buffers are allocated per call, so they land in the CUDA graph pool on capture
     and are reused on replay. The down kernel's arrival counters are zeroed here and
     reset in-kernel, so replaying the graph starts from the initial state.
+
+    ``counters`` (optional): a pre-zeroed int32 buffer of at least
+    ``lowrank // block_n`` elements on the input device, owned by the caller
+    (GatedResidual._mix_v2_counters, allocated before graph capture). When
+    supplied it is reused as-is, so decode no longer launches a ``torch.zeros``
+    fill kernel per HC site; the down kernel resets the entries it touched to
+    zero before returning, so the buffer is reusable on every replay. When omitted
+    (offline callers) a fresh zeroed buffer is allocated as before.
     """
     rows, k = hyper_input_normed.shape
     lowrank = w_down.shape[0]
@@ -611,7 +620,20 @@ def fused_hc_mix_v2(
     split_k = cfg["split_k"]
     t = torch.empty((block_m, lowrank), dtype=dtype, device=device)
     partial = torch.empty((split_k, block_m, lowrank), dtype=torch.float32, device=device)
-    counters = torch.zeros((lowrank // cfg["block_n"],), dtype=torch.int32, device=device)
+    n_counters = lowrank // cfg["block_n"]
+    if (
+        counters is not None
+        and counters.dtype == torch.int32
+        and counters.device == device
+        and counters.numel() >= n_counters
+        and counters.is_contiguous()
+    ):
+        # Reuse in place (zero allocations, zero fill kernels). Slice when the
+        # preallocated buffer is larger than this config's block count.
+        if counters.numel() != n_counters:
+            counters = counters[:n_counters]
+    else:
+        counters = torch.zeros((n_counters,), dtype=torch.int32, device=device)
     out = torch.empty((rows, hs), dtype=dtype, device=device)
     _hc_mix_v2_down_kernel[(lowrank // cfg["block_n"], split_k)](
         hyper_input_normed,
@@ -657,9 +679,12 @@ def fused_hc_mix(
     hc: int,
     hs: int,
     w_up_t: torch.Tensor | None = None,
+    counters: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if w_up_t is not None and v2_supported(hyper_input_normed, w_down, w_up, w_up_t, hc, hs):
-        return fused_hc_mix_v2(hyper_input_normed, w_down, w_up, w_up_t, hc, hs)
+        return fused_hc_mix_v2(
+            hyper_input_normed, w_down, w_up, w_up_t, hc, hs, counters=counters
+        )
     if _is_hip:
         return _fused_hc_mix_hip(hyper_input_normed, w_down, w_up, hc, hs)
     rows, k = hyper_input_normed.shape
