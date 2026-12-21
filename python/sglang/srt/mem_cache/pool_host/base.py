@@ -26,6 +26,11 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_allocator_from_storage,
     hip_host_memory_is_gtt,
 )
+from sglang.srt.mem_cache.pool_host.host_memory_grant import (
+    HostMemoryRegion,
+    allocator_memory_regions,
+    release_host_allocator,
+)
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
     HUGEPAGE_MODE_OFF,
@@ -556,6 +561,24 @@ class HostKVCache(abc.ABC):
         self.kv_buffer = self.init_kv_buffer()
         self.fd = getattr(self.allocator, "fd", None)
 
+    def host_memory_regions(self) -> tuple[HostMemoryRegion, ...]:
+        """Return grant-attachable host memory regions for this pool's allocator."""
+        return allocator_memory_regions(getattr(self, "allocator", None))
+
+    def host_grant_info(self):
+        """Legacy single-region accessor; use host_memory_regions() for all regions."""
+        regions = self.host_memory_regions()
+        if not regions:
+            return None
+        if len(regions) == 1:
+            # HostMemoryRegion exposes fd/host_ptr/len_bytes/offset_bytes directly,
+            # preserving consumers written for the single-region contract.
+            return regions[0]
+        raise RuntimeError(
+            f"host pool {getattr(self, 'pool_label', '<host pool>')!r} has "
+            f"{len(regions)} memory regions; use host_memory_regions()"
+        )
+
     def get_mapping_lengths(self) -> list[int]:
         """Return the requested byte length of each host mapping.
 
@@ -584,7 +607,9 @@ class HostKVCache(abc.ABC):
             for buf in buffers:
                 if buf is not None:
                     _cuda_host_unregister(buf)
+        buffers = None
         self.kv_buffer = None
+        release_host_allocator(getattr(self, "allocator", None))
 
     # Bytes between strided device KV rows; None (the default, and what a pool
     # built without `_init_device_row_stride` keeps) means packed rows.

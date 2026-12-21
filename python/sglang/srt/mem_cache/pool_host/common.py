@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import importlib
 import json
 import logging
 import math
@@ -16,6 +17,7 @@ from typing import Callable, Optional, Union
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.pool_host.host_memory_grant import HostMemoryRegion
 from sglang.srt.mem_cache.storage.mmap import (
     alloc_mmap,
     hugetlb_pool_free_bytes,
@@ -64,12 +66,22 @@ class HostTensorAllocator:
         """Whether allocate() can honor the SGLANG hugepage policy."""
         return cls.allocate is HostTensorAllocator.allocate
 
+    def memory_regions(self) -> tuple[HostMemoryRegion, ...]:
+        """Return grant-attachable host memory mappings, if the allocator has any."""
+        return ()
+
+    def release(self) -> None:
+        """Release allocator-owned mappings/fds. Implementations must be idempotent."""
+        return None
+
 
 class ShmHostTensorAllocator(HostTensorAllocator):
     def __init__(self):
         super().__init__()
         self.fds = []
         self.mms = []
+        self._tensors = []
+        self._lengths = []
 
     @property
     def fd(self):
@@ -90,16 +102,138 @@ class ShmHostTensorAllocator(HostTensorAllocator):
         tensor, fd, mm = alloc_shm(dims, dtype)
         self.fds.append(fd)
         self.mms.append(mm)
+        self._tensors.append(tensor)
+        self._lengths.append(len(mm))
         return tensor
 
-    def __del__(self):
-        for fd in getattr(self, "fds", []):
+    def memory_regions(self) -> tuple[HostMemoryRegion, ...]:
+        return tuple(
+            HostMemoryRegion(
+                fd=fd,
+                host_ptr=tensor.data_ptr(),
+                len_bytes=length,
+                offset_bytes=0,
+            )
+            for fd, tensor, length in zip(
+                self.fds, self._tensors, self._lengths, strict=True
+            )
+        )
+
+    def release(self) -> None:
+        fds = getattr(self, "fds", [])
+        mms = getattr(self, "mms", [])
+        self.fds = []
+        self.mms = []
+        self._tensors = []
+        self._lengths = []
+        for mm in mms:
+            try:
+                mm.close()
+            except (BufferError, OSError, ValueError):
+                pass
+        for fd in fds:
             if fd is not None:
                 try:
                     os.close(fd)
                 except OSError:
                     pass
-        self.fds = []
+
+    def __del__(self):
+        try:
+            self.release()
+        except Exception:
+            pass
+
+
+_HOST_ALLOCATOR_PLUGIN_PREFIX = "plugin:"
+_BUILTIN_ALLOCATOR_NAMES = frozenset(
+    {"default", "mooncake", "mori", "shm", "sealed_memfd", "tensorcast"}
+)
+_HOST_ALLOCATOR_RESOLVERS: dict[str, Callable[[], type[HostTensorAllocator]]] = {}
+
+
+def register_host_allocator(
+    name: str,
+    resolver: Union[type[HostTensorAllocator], Callable[[], type[HostTensorAllocator]]],
+    *,
+    replace: bool = False,
+) -> None:
+    """Register a named host allocator class/resolver for HiCache pools.
+
+    ``resolver`` is a zero-argument callable returning an allocator class (or
+    the class itself).  Names registered here are resolvable through the same
+    selection path as built-in allocators and may be selected from dynamic
+    backend ``extra_config["allocator"]``.
+    """
+    if not isinstance(name, str) or not name or ":" in name:
+        raise ValueError(
+            "host allocator name must be a non-empty string without ':'"
+        )
+    if name in _BUILTIN_ALLOCATOR_NAMES:
+        raise ValueError(f"host allocator name {name!r} is reserved")
+    if isinstance(resolver, type):
+        cls = resolver
+        if not issubclass(cls, HostTensorAllocator):
+            raise TypeError(
+                f"host allocator class must subclass HostTensorAllocator, got {cls!r}"
+            )
+
+        def _class_resolver():
+            return cls
+
+        resolver = _class_resolver
+    if not callable(resolver):
+        raise TypeError("host allocator resolver must be callable or a class")
+    if name in _HOST_ALLOCATOR_RESOLVERS and not replace:
+        raise ValueError(f"host allocator {name!r} is already registered")
+    _HOST_ALLOCATOR_RESOLVERS[name] = resolver
+
+
+def _resolve_registered_allocator_class(name: str) -> type[HostTensorAllocator]:
+    cls = _HOST_ALLOCATOR_RESOLVERS[name]()
+    if not isinstance(cls, type) or not issubclass(cls, HostTensorAllocator):
+        raise TypeError(
+            f"host allocator resolver for {name!r} returned invalid class {cls!r}"
+        )
+    return cls
+
+
+def _plugin_allocator_key(module_path: str, class_name: str) -> str:
+    if (
+        not isinstance(module_path, str)
+        or not module_path
+        or ":" in module_path
+        or any(ch.isspace() for ch in module_path)
+    ):
+        raise ValueError(
+            "allocator.module_path must be a non-empty module path without ':' or whitespace"
+        )
+    if (
+        not isinstance(class_name, str)
+        or not class_name
+        or not class_name.isidentifier()
+    ):
+        raise ValueError("allocator.class_name must be a valid Python identifier")
+    return f"{_HOST_ALLOCATOR_PLUGIN_PREFIX}{module_path}:{class_name}"
+
+
+def _resolve_plugin_allocator_class(allocator_type: str) -> type[HostTensorAllocator]:
+    spec = allocator_type[len(_HOST_ALLOCATOR_PLUGIN_PREFIX) :]
+    module_path, sep, class_name = spec.partition(":")
+    if not sep or not module_path or not class_name:
+        raise ValueError(f"invalid host allocator plugin spec {allocator_type!r}")
+    module = importlib.import_module(module_path)
+    cls = getattr(module, class_name, None)
+    if cls is None:
+        raise RuntimeError(
+            f"host allocator plugin {module_path!r} has no class {class_name!r}"
+        )
+    if not isinstance(cls, type) or not issubclass(cls, HostTensorAllocator):
+        raise TypeError(
+            f"host allocator plugin {module_path}:{class_name} must subclass "
+            "HostTensorAllocator"
+        )
+    return cls
 
 
 def _get_allocator_class_from_storage(
@@ -112,6 +246,10 @@ def _get_allocator_class_from_storage(
     get_allocator_from_storage() sees at instantiation (and falls back to the
     default allocator); tensorcast's SCRATCH transfer mode resolves there too.
     """
+    if allocator_type.startswith(_HOST_ALLOCATOR_PLUGIN_PREFIX):
+        return _resolve_plugin_allocator_class(allocator_type)
+    if allocator_type in _HOST_ALLOCATOR_RESOLVERS:
+        return _resolve_registered_allocator_class(allocator_type)
     if allocator_type == "mooncake":
         # MooncakeHostTensorAllocator.__init__ imports this.
         from mooncake.store import MooncakeHostMemAllocator  # noqa: F401
@@ -131,6 +269,12 @@ def _get_allocator_class_from_storage(
         return UMBPHostTensorAllocator
     if allocator_type == "shm":
         return ShmHostTensorAllocator
+    if allocator_type == "sealed_memfd":
+        from sglang.srt.mem_cache.pool_host.sealed_memfd import (
+            SealedMemfdHugepageAllocator,
+        )
+
+        return SealedMemfdHugepageAllocator
     if allocator_type == "tensorcast":
         from sglang.srt.mem_cache.storage.tensorcast_store.host_allocator import (
             tensorcast_host_allocator_class_from_runtime,
@@ -176,6 +320,38 @@ def get_allocator_from_storage(allocator_type):
     return _get_allocator_class_from_storage(allocator_type)()
 
 
+def _allocator_type_from_config(allocator_config) -> str:
+    if isinstance(allocator_config, str):
+        if not allocator_config:
+            raise ValueError("allocator name must be a non-empty string")
+        if (
+            allocator_config not in _BUILTIN_ALLOCATOR_NAMES
+            and allocator_config not in _HOST_ALLOCATOR_RESOLVERS
+        ):
+            available = sorted(_BUILTIN_ALLOCATOR_NAMES | set(_HOST_ALLOCATOR_RESOLVERS))
+            raise ValueError(
+                f"unknown HiCache host allocator {allocator_config!r}; "
+                f"available={available}, or configure "
+                "{module_path, class_name}"
+            )
+        return allocator_config
+    if isinstance(allocator_config, dict):
+        unknown = set(allocator_config) - {"module_path", "class_name"}
+        if unknown:
+            raise ValueError(
+                "allocator plugin config accepts only module_path/class_name; "
+                f"unknown keys={sorted(unknown)}"
+            )
+        return _plugin_allocator_key(
+            allocator_config.get("module_path"),
+            allocator_config.get("class_name"),
+        )
+    raise ValueError(
+        "HiCache allocator must be a built-in/registered name or "
+        "{module_path, class_name} mapping"
+    )
+
+
 def get_allocator_type() -> str:
     """The host-allocator kind the published HiCache configuration asks for."""
 
@@ -183,14 +359,19 @@ def get_allocator_type() -> str:
     if backend == "shm":
         return "shm"
     if backend == "dynamic":
-        extra_config_str = get_memory().hicache_storage_backend_extra_config
-        if extra_config_str:
+        extra_config = get_memory().hicache_storage_backend_extra_config
+        if extra_config:
             try:
-                config = json.loads(extra_config_str)
-                if config.get("allocator") == "shm":
-                    return "shm"
-            except Exception:
-                pass
+                config = (
+                    extra_config
+                    if isinstance(extra_config, dict)
+                    else json.loads(extra_config)
+                )
+            except Exception as error:  # noqa: BLE001 - legacy malformed config
+                logger.warning("invalid HiCache extra_config JSON: %s", error)
+                config = {}
+            if isinstance(config, dict) and config.get("allocator") is not None:
+                return _allocator_type_from_config(config["allocator"])
     return backend or "default"
 
 

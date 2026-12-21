@@ -14,6 +14,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     _cuda_host_unregister,
     get_allocator_from_storage,
 )
+from sglang.srt.mem_cache.pool_host.host_memory_grant import release_host_allocator
 from sglang.srt.utils import is_cuda, is_hip
 
 _is_cuda = is_cuda()
@@ -245,6 +246,7 @@ class _SharedPageEnvelopeHostBacking:
                 if self.pin_memory and (_is_cuda or _is_hip):
                     _cuda_host_unregister(self.raw)
                 self.raw = None
+                release_host_allocator(self.allocator)
             finally:
                 self._finish_compaction()
 

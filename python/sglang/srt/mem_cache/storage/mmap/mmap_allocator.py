@@ -146,11 +146,21 @@ def hugetlb_pool_free_bytes() -> int:
     return free_bytes
 
 
-def _track_hugepage_tensor(tensor: torch.Tensor) -> torch.Tensor:
+def track_hugepage_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Record that ``tensor`` is backed by a hugetlb mapping.
+
+    Host registration needs to know a tensor is hugepage-backed so it can round
+    the registered range to a whole hugepage. Allocators outside this module
+    that map hugetlb memory call this helper as well.
+    """
     key = tensor.untyped_storage().data_ptr()
     _hugepage_storage_keys.add(key)
     weakref.finalize(tensor, _hugepage_storage_keys.discard, key)
     return tensor
+
+
+# Backward-compatible private alias for existing callers/tests.
+_track_hugepage_tensor = track_hugepage_tensor
 
 
 @functools.cache
@@ -178,21 +188,26 @@ def _has_madv_populate_write() -> bool:
         probe.close()
 
 
-def _mmap_prefaulted(fileno: int, alloc_bytes: int, flags: int) -> mmap.mmap:
-    """mmap `alloc_bytes` with every page already faulted in and writable.
+def mmap_prefaulted(fileno: int, alloc_bytes: int, flags: int) -> mmap.mmap:
+    """mmap ``alloc_bytes`` with every page already faulted in and writable.
 
-    cudaHostRegister has to pin real, pre-faulted pages, so these mappings can
-    never be handed back lazily. MAP_POPULATE and MADV_POPULATE_WRITE each give
-    that guarantee on their own, but asking for both makes the kernel walk the
-    whole mapping twice. Prefer the madvise, which additionally reports a
-    failure (e.g. ENOMEM) instead of leaving pages quietly unpopulated, and fall
-    back to MAP_POPULATE only where the kernel lacks it.
+    cudaHostRegister has to pin real, pre-faulted physical pages, so these
+    mappings can never be handed back lazily. MAP_POPULATE and
+    MADV_POPULATE_WRITE each give that guarantee on their own, but asking for
+    both makes the kernel walk the whole mapping twice. Prefer the madvise,
+    which additionally reports a failure (e.g. ENOMEM) instead of leaving pages
+    quietly unpopulated, and fall back to MAP_POPULATE only where the kernel
+    lacks it.
     """
     if _has_madv_populate_write():
         mm = mmap.mmap(fileno, alloc_bytes, flags=flags, prot=_PROT_RW)
         mm.madvise(_MADV_POPULATE_WRITE)
         return mm
     return mmap.mmap(fileno, alloc_bytes, flags=flags | _MAP_POPULATE, prot=_PROT_RW)
+
+
+# Backward-compatible private alias for existing callers/tests.
+_mmap_prefaulted = mmap_prefaulted
 
 
 def _mmap_private_parallel_prefaulted(alloc_bytes: int, num_threads: int) -> mmap.mmap:
@@ -312,7 +327,7 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
         else:
             try:
                 array = _alloc_hugepage(n_bytes, alloc_bytes, extra_flags)
-                return _track_hugepage_tensor(
+                return track_hugepage_tensor(
                     torch.frombuffer(array, dtype=dtype, count=math.prod(dims)).reshape(
                         dims
                     )
